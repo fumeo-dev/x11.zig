@@ -1,0 +1,16 @@
+//! Flat exports for core X11 protocol declarations.
+//!
+//! Requests, events, reusable types, and XID types are intentionally exposed
+//! from this single namespace.
+
+pub const Window = @import("xproto/types.zig").Window;
+pub const Drawable = @import("xproto/types.zig").Drawable;
+pub const Pixmap = @import("xproto/types.zig").Pixmap;
+pub const Rectangle = @import("xproto/types.zig").Rectangle;
+
+pub const GetInputFocus = @import("xproto/requests/GetInputFocus.zig");
+pub const GetGeometry = @import("xproto/requests/GetGeometry.zig");
+pub const MapWindow = @import("xproto/requests/MapWindow.zig");
+
+pub const Expose = @import("xproto/events/Expose.zig");
+pub const KeyPress = @import("xproto/events/KeyPress.zig");
