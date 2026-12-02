@@ -722,7 +722,7 @@ test "encodes the setup request with authorization" {
 }
 
 test "rejects an authorization protocol name that is too long" {
-    const name = [_]u8{0} ** 65536;
+    const name: [65536]u8 = @splat(0);
 
     var buffer: [12]u8 = undefined;
     var writer = Writer.fixed(&buffer);
@@ -737,7 +737,7 @@ test "rejects an authorization protocol name that is too long" {
 }
 
 test "rejects authorization data that is too long" {
-    const data = [_]u8{0} ** 65536;
+    const data: [65536]u8 = @splat(0);
 
     var buffer: [12]u8 = undefined;
     var writer = Writer.fixed(&buffer);
