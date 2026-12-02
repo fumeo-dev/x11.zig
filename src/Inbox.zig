@@ -869,6 +869,35 @@ test "synchronization is requested before a sequence wrap can become ambiguous" 
     try std.testing.expectEqual(synchronization_threshold + 3, next_application);
 }
 
+test "synchronization reconstructs its reply across the 16-bit boundary" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const anchor: u64 = 0xffff;
+    inbox.sequence_anchor = anchor;
+    inbox.requests_sent = anchor + synchronization_threshold;
+    try std.testing.expect(inbox.needsSynchronization());
+
+    const synchronization = try inbox.registerSynchronization();
+    try std.testing.expectEqual(anchor + synchronization_threshold + 1, synchronization);
+    const following = try inbox.registerRequest(.single);
+    try std.testing.expectEqual(synchronization + 1, following);
+
+    const sync_bytes = makeReply(@truncate(synchronization), .little);
+    var reader = Reader.fixed(&sync_bytes);
+    try inbox.receive(&reader);
+
+    try std.testing.expectEqual(synchronization, inbox.sequence_anchor);
+    try std.testing.expectEqual(synchronization, inbox.requests_done);
+    try std.testing.expect(inbox.synchronization_sequence == null);
+
+    const following_state = try inbox.requestState(following);
+    try std.testing.expect(std.meta.activeTag(following_state) == .pending);
+
+    const next = try inbox.registerRequest(.no_reply);
+    try std.testing.expectEqual(following + 1, next);
+}
+
 test "synchronization X11 errors clear the barrier and advance completion" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
