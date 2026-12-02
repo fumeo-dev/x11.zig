@@ -323,8 +323,10 @@ fn shouldEnqueueWaitSynchronization(
     self: *const Client,
     comptime RequestType: type,
 ) bool {
-    return RequestType.response_kind == .no_reply and
-        self.inbox.synchronization_sequence == null;
+    return switch (RequestType.response_kind) {
+        .no_reply, .multiple => self.inbox.synchronization_sequence == null,
+        .single => false,
+    };
 }
 
 fn validateEncodedRequest(
@@ -491,16 +493,18 @@ fn initTestClient(allocator: Allocator) Client {
     };
 }
 
-test "no-reply wait requests a synchronization barrier when needed" {
+test "no-reply and multiple waits request synchronization when needed" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
 
     try std.testing.expect(client.shouldEnqueueWaitSynchronization(xproto.MapWindow));
     try std.testing.expect(!client.shouldEnqueueWaitSynchronization(TestSingleRequest));
+    try std.testing.expect(client.shouldEnqueueWaitSynchronization(TestMultipleRequest));
 
     const synchronization = try client.inbox.registerSynchronization();
     try std.testing.expectEqual(@as(u64, 1), synchronization);
     try std.testing.expect(!client.shouldEnqueueWaitSynchronization(xproto.MapWindow));
+    try std.testing.expect(!client.shouldEnqueueWaitSynchronization(TestMultipleRequest));
 }
 
 fn makeClientTestPacket(
