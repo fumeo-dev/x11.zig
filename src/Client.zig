@@ -160,6 +160,13 @@ pub fn wait(self: *Client, cookie: anytype) !CookieResponse(@TypeOf(cookie)) {
 
         switch (state) {
             .pending => {
+                if (self.shouldEnqueueWaitSynchronization(RequestType)) {
+                    // No-reply requests have no success packet. A synchronization
+                    // reply establishes completion even when no other traffic arrives.
+                    try self.enqueueSynchronization();
+                    flushed = false;
+                }
+
                 if (!flushed) {
                     try self.flush();
                     flushed = true;
@@ -310,6 +317,14 @@ fn validateCookie(self: *const Client, cookie: anytype) !u64 {
         return error.InvalidCookie;
     }
     return sequence;
+}
+
+fn shouldEnqueueWaitSynchronization(
+    self: *const Client,
+    comptime RequestType: type,
+) bool {
+    return RequestType.response_kind == .no_reply and
+        self.inbox.synchronization_sequence == null;
 }
 
 fn validateEncodedRequest(
@@ -474,6 +489,18 @@ fn initTestClient(allocator: Allocator) Client {
         .setup = undefined,
         .inbox = Inbox.init(allocator, .little),
     };
+}
+
+test "no-reply wait requests a synchronization barrier when needed" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    try std.testing.expect(client.shouldEnqueueWaitSynchronization(xproto.MapWindow));
+    try std.testing.expect(!client.shouldEnqueueWaitSynchronization(TestSingleRequest));
+
+    const synchronization = try client.inbox.registerSynchronization();
+    try std.testing.expectEqual(@as(u64, 1), synchronization);
+    try std.testing.expect(!client.shouldEnqueueWaitSynchronization(xproto.MapWindow));
 }
 
 fn makeClientTestPacket(
