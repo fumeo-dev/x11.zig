@@ -869,6 +869,32 @@ test "synchronization is requested before a sequence wrap can become ambiguous" 
     try std.testing.expectEqual(synchronization_threshold + 3, next_application);
 }
 
+test "synchronization X11 errors clear the barrier and advance completion" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const earlier = try inbox.registerRequest(.no_reply);
+    const synchronization = try inbox.registerSynchronization();
+    const following = try inbox.registerRequest(.single);
+
+    const bytes = makeError(@truncate(synchronization), .little);
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+
+    try std.testing.expectEqual(synchronization, inbox.requests_done);
+    try std.testing.expect(inbox.synchronization_sequence == null);
+
+    const earlier_state = try inbox.requestState(earlier);
+    try std.testing.expect(std.meta.activeTag(earlier_state) == .success);
+    try inbox.finishResult(earlier);
+
+    const following_state = try inbox.requestState(following);
+    try std.testing.expect(std.meta.activeTag(following_state) == .pending);
+
+    const next = try inbox.registerRequest(.no_reply);
+    try std.testing.expectEqual(synchronization + 2, next);
+}
+
 test "reply length and payload are retained exactly" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
