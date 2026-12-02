@@ -1,4 +1,8 @@
-//! Represents an initialized X11 client session.
+//! Represents an initialized, single-threaded X11 client session.
+//!
+//! A Client owns its connection, setup response, and Inbox. Do not copy an
+//! initialized Client value. Cookies are copyable and remain valid until the
+//! corresponding request is completed, consumed, or discarded.
 
 const Client = @This();
 
@@ -6,36 +10,593 @@ const std = @import("std");
 const Connection = @import("Connection.zig");
 const Display = @import("Display.zig").Display;
 const Handshake = @import("Handshake.zig");
+const Inbox = @import("Inbox.zig");
+const protocol = @import("protocol.zig");
+const xproto = protocol.xproto;
 
 const Allocator = std.mem.Allocator;
+const Endian = std.builtin.Endian;
 const Io = std.Io;
+const Writer = Io.Writer;
 
-connection: Connection,
-setup: Handshake.Response,
+var next_client_id: std.atomic.Value(u64) = .init(1);
 
-/// Opens and initializes an X11 client session.
-pub fn open(allocator: Allocator, io: Io, display: Display) !Client {
-    var connection = try Connection.open(
-        allocator,
-        io,
-        display,
-    );
-    errdefer connection.close();
+/// A request-specific, copyable handle to one request sent by a Client.
+///
+/// The upper 64 bits identify the originating Client and the lower 64 bits
+/// contain the monotonically increasing request sequence number.
+pub fn Cookie(comptime RequestType: type) type {
+    protocol.validateRequest(RequestType);
 
-    const setup = try Handshake.perform(
-        allocator,
-        .{},
-        &connection,
-    );
+    return enum(u128) {
+        _,
 
-    return .{
-        .connection = connection,
-        .setup = setup,
+        pub const Request = RequestType;
+        pub const Response = protocol.ResponseFor(RequestType);
     };
 }
 
-/// Closes the client session and releases all resources owned by it.
+/// An owned raw event packet transferred from the Client to its caller.
+pub const Event = Inbox.Event;
+
+/// Options used when opening a Client.
+pub const OpenOptions = struct {
+    /// Byte order used by the X11 connection and all subsequent requests.
+    byte_order: Endian = .native,
+};
+
+allocator: Allocator,
+client_id: u64,
+byte_order: Endian,
+connection: Connection,
+setup: Handshake.Response,
+inbox: Inbox,
+failure: ?anyerror = null,
+closed: bool = false,
+
+/// Opens and initializes an X11 client session using native byte order.
+pub fn open(allocator: Allocator, io: Io, display: Display) !Client {
+    return openWithOptions(allocator, io, display, .{});
+}
+
+/// Opens and initializes an X11 client session with explicit options.
+pub fn openWithOptions(
+    allocator: Allocator,
+    io: Io,
+    display: Display,
+    options: OpenOptions,
+) !Client {
+    const client_id = try allocateClientId();
+
+    var connection = try Connection.open(allocator, io, display);
+    errdefer connection.close();
+
+    var setup = try Handshake.perform(
+        allocator,
+        .{ .byte_order = options.byte_order },
+        &connection,
+    );
+    errdefer setup.deinit();
+
+    switch (setup.status) {
+        .success => {},
+        .failed => return error.HandshakeFailed,
+        .authenticate => return error.AuthenticationRequired,
+    }
+
+    return .{
+        .allocator = allocator,
+        .client_id = client_id,
+        .byte_order = options.byte_order,
+        .connection = connection,
+        .setup = setup,
+        .inbox = Inbox.init(allocator, options.byte_order),
+    };
+}
+
+/// Closes the client session and releases all resources it owns.
+///
+/// Closing is idempotent. Outstanding Cookies become invalid.
 pub fn close(self: *Client) void {
+    if (self.closed) return;
+    self.closed = true;
+
+    self.inbox.deinit();
     self.setup.deinit();
     self.connection.close();
+}
+
+/// Encodes and queues a request, returning its typed Cookie.
+///
+/// This does not explicitly flush the connection. A synchronization request
+/// is inserted automatically before the 16-bit wire sequence can become
+/// ambiguous.
+pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
+    try self.checkUsable();
+
+    const RequestType = @TypeOf(request);
+    protocol.validateRequest(RequestType);
+
+    var encoded: Writer.Allocating = .init(self.allocator);
+    defer encoded.deinit();
+
+    try RequestType.encode(request, &encoded.writer, self.byte_order);
+    const bytes = encoded.written();
+    try self.validateEncodedRequest(RequestType, bytes);
+
+    const sequence = try self.registerRequest(RequestType.response_kind);
+    self.writeToConnection(bytes) catch |err| return err;
+
+    return makeCookie(RequestType, self.client_id, sequence);
+}
+
+/// Flushes all queued requests to the X server.
+pub fn flush(self: *Client) !void {
+    try self.checkUsable();
+
+    self.connection.writer().flush() catch |err| {
+        self.failure = err;
+        return err;
+    };
+}
+
+/// Waits for the next response associated with a request Cookie.
+///
+/// For multiple-response requests, each call returns one reply. Once all
+/// replies have arrived and been consumed, a subsequent call returns `.done`.
+pub fn wait(self: *Client, cookie: anytype) !CookieResponse(@TypeOf(cookie)) {
+    try self.checkUsable();
+
+    const CookieType = @TypeOf(cookie);
+    const RequestType = CookieType.Request;
+    const sequence = try self.validateCookie(cookie);
+
+    var flushed = false;
+    while (true) {
+        const state = self.inbox.requestState(sequence) catch |err| {
+            if (err == error.InvalidSequence) return error.InvalidCookie;
+            return err;
+        };
+
+        switch (state) {
+            .pending => {
+                if (!flushed) {
+                    try self.flush();
+                    flushed = true;
+                }
+                try self.receiveNext();
+            },
+            .packet => |packet| {
+                if (packet.kind == .x11_error) {
+                    const x11_error = protocol.X11Error.decode(
+                        packet.bytes,
+                        self.byte_order,
+                    ) catch |err| {
+                        try self.inbox.discard(sequence);
+                        return err;
+                    };
+
+                    try self.inbox.consumeResponse(sequence);
+                    return .{
+                        .allocator = self.allocator,
+                        .result = .{ .x11_error = x11_error },
+                    };
+                }
+
+                if (comptime RequestType.response_kind == .no_reply) {
+                    return error.UnexpectedReply;
+                } else {
+                    var reply = RequestType.decode(
+                        self.allocator,
+                        packet.bytes,
+                        self.byte_order,
+                    ) catch |err| {
+                        // An allocation failure leaves the packet available for
+                        // retry. A malformed typed reply abandons only this Cookie;
+                        // packet framing has already been consumed safely.
+                        if (err == error.OutOfMemory) return err;
+                        try self.inbox.discard(sequence);
+                        return err;
+                    };
+                    errdefer deinitReply(RequestType.Reply, self.allocator, &reply);
+
+                    if (comptime RequestType.response_kind == .multiple) {
+                        if (comptime @hasDecl(RequestType, "isFinalReply")) {
+                            if (RequestType.isFinalReply(reply)) {
+                                try self.inbox.markFinalReply(sequence);
+                            }
+                        }
+                    }
+
+                    try self.inbox.consumeResponse(sequence);
+                    return .{
+                        .allocator = self.allocator,
+                        .result = .{ .reply = reply },
+                    };
+                }
+            },
+            .success => {
+                if (comptime RequestType.response_kind == .no_reply) {
+                    try self.inbox.finishResult(sequence);
+                    return .{
+                        .allocator = self.allocator,
+                        .result = .success,
+                    };
+                } else {
+                    return error.UnexpectedCompletion;
+                }
+            },
+            .missing_reply => {
+                try self.inbox.finishResult(sequence);
+                return error.MissingReply;
+            },
+            .done => {
+                if (comptime RequestType.response_kind == .multiple) {
+                    try self.inbox.finish(sequence);
+                    return .{
+                        .allocator = self.allocator,
+                        .result = .done,
+                    };
+                } else {
+                    return error.UnexpectedCompletion;
+                }
+            },
+        }
+    }
+}
+
+/// Discards a request's buffered and future responses without cancelling it
+/// on the X server. The Cookie becomes invalid immediately.
+pub fn discard(self: *Client, cookie: anytype) !void {
+    try self.checkUsable();
+    const sequence = try self.validateCookie(cookie);
+    self.inbox.discard(sequence) catch |err| {
+        if (err == error.InvalidSequence) return error.InvalidCookie;
+        return err;
+    };
+}
+
+/// Waits for and transfers the oldest queued raw event to the caller.
+///
+/// The returned Event owns its bytes and remains valid after Client.close().
+pub fn waitEvent(self: *Client) !Event {
+    try self.checkUsable();
+
+    if (self.inbox.popEvent()) |event| return event;
+
+    try self.flush();
+    while (true) {
+        try self.receiveNext();
+        if (self.inbox.popEvent()) |event| return event;
+    }
+}
+
+fn allocateClientId() !u64 {
+    while (true) {
+        const current = next_client_id.load(.monotonic);
+        if (current == 0 or current == std.math.maxInt(u64)) {
+            return error.ClientIdExhausted;
+        }
+        if (next_client_id.cmpxchgWeak(
+            current,
+            current + 1,
+            .monotonic,
+            .monotonic,
+        ) == null) {
+            return current;
+        }
+    }
+}
+
+fn makeCookie(
+    comptime RequestType: type,
+    client_id: u64,
+    sequence: u64,
+) Cookie(RequestType) {
+    const value = (@as(u128, client_id) << 64) | sequence;
+    return @fromBackingInt(@intCast(value));
+}
+
+fn CookieResponse(comptime CookieType: type) type {
+    return CookieType.Response;
+}
+
+fn validateCookie(self: *const Client, cookie: anytype) !u64 {
+    const value: u128 = @backingInt(cookie);
+    const client_id: u64 = @truncate(value >> 64);
+    const sequence: u64 = @truncate(value);
+
+    if (client_id != self.client_id or sequence == 0) {
+        return error.InvalidCookie;
+    }
+    return sequence;
+}
+
+fn validateEncodedRequest(
+    self: *const Client,
+    comptime RequestType: type,
+    bytes: []const u8,
+) !void {
+    if (bytes.len < 4 or bytes.len % 4 != 0) return error.InvalidRequestEncoding;
+    if (bytes[0] != RequestType.opcode) return error.InvalidRequestEncoding;
+
+    const words = bytes.len / 4;
+    if (words > std.math.maxInt(u16)) return error.BigRequestsUnsupported;
+
+    var reader: Io.Reader = .fixed(bytes[2..4]);
+    const encoded_words = try reader.takeInt(u16, self.byte_order);
+    if (encoded_words == 0) return error.BigRequestsUnsupported;
+    if (@as(usize, encoded_words) != words) return error.InvalidRequestEncoding;
+
+    if (self.setup.maximum_request_length) |maximum| {
+        if (words > @as(usize, maximum)) return error.RequestTooLarge;
+    }
+}
+
+fn registerRequest(self: *Client, kind: protocol.ResponseKind) !u64 {
+    while (true) {
+        if (self.inbox.needsSynchronization()) {
+            try self.enqueueSynchronization();
+        }
+
+        const inbox_kind: Inbox.RequestKind = switch (kind) {
+            .no_reply => .no_reply,
+            .single => .single,
+            .multiple => .multiple,
+        };
+
+        const sequence = self.inbox.registerRequest(inbox_kind) catch |err| {
+            switch (err) {
+                error.SynchronizationPending, error.SynchronizationRequired => {
+                    try self.flush();
+                    while (self.inbox.synchronization_sequence != null) {
+                        try self.receiveNext();
+                    }
+                    continue;
+                },
+                else => return err,
+            }
+        };
+        return sequence;
+    }
+}
+
+fn enqueueSynchronization(self: *Client) !void {
+    _ = try self.inbox.registerSynchronization();
+
+    var bytes: [4]u8 = undefined;
+    var writer = Writer.fixed(&bytes);
+    xproto.GetInputFocus.encode(.{}, &writer, self.byte_order) catch |err| {
+        self.failure = err;
+        return err;
+    };
+
+    self.writeToConnection(writer.buffered()) catch |err| return err;
+}
+
+fn writeToConnection(self: *Client, bytes: []const u8) !void {
+    self.connection.writer().writeAll(bytes) catch |err| {
+        self.failure = err;
+        return err;
+    };
+}
+
+fn receiveNext(self: *Client) !void {
+    self.inbox.receive(self.connection.reader()) catch |err| {
+        self.failure = err;
+        return err;
+    };
+}
+
+fn checkUsable(self: *const Client) !void {
+    if (self.closed) return error.ClientClosed;
+    if (self.failure) |err| return err;
+}
+
+fn deinitReply(
+    comptime Reply: type,
+    allocator: Allocator,
+    reply: *Reply,
+) void {
+    if (comptime switch (@typeInfo(Reply)) {
+        .@"struct", .@"union" => @hasDecl(Reply, "deinit"),
+        else => false,
+    }) {
+        reply.deinit(allocator);
+    }
+}
+
+test "typed Client API specializes no-reply, single, and multiple Cookies" {
+    const MultipleRequest = struct {
+        pub const opcode: u8 = 200;
+        pub const response_kind: protocol.ResponseKind = .multiple;
+        pub const Reply = u8;
+
+        pub fn encode(_: @This(), _: *Writer, _: Endian) !void {}
+
+        pub fn decode(_: Allocator, _: []const u8, _: Endian) !Reply {
+            return 0;
+        }
+
+        pub fn isFinalReply(_: Reply) bool {
+            return false;
+        }
+    };
+
+    const client: *Client = undefined;
+    const geometry_cookie = makeCookie(xproto.GetGeometry, 1, 1);
+    const map_window_cookie = makeCookie(xproto.MapWindow, 1, 2);
+    const multiple_cookie = makeCookie(MultipleRequest, 1, 3);
+
+    try std.testing.expect(@TypeOf(geometry_cookie) == Cookie(xproto.GetGeometry));
+    try std.testing.expect(@TypeOf(map_window_cookie) == Cookie(xproto.MapWindow));
+    try std.testing.expect(@TypeOf(multiple_cookie) == Cookie(MultipleRequest));
+
+    _ = @TypeOf(client.send(xproto.GetGeometry{ .drawable = 1 }));
+    _ = @TypeOf(client.send(xproto.MapWindow{ .window = 1 }));
+    _ = @TypeOf(client.wait(geometry_cookie));
+    _ = @TypeOf(client.wait(map_window_cookie));
+    _ = @TypeOf(client.wait(multiple_cookie));
+    _ = @TypeOf(client.discard(multiple_cookie));
+}
+
+fn testReplyRequestType(
+    comptime kind: protocol.ResponseKind,
+    comptime request_opcode: u8,
+) type {
+    return struct {
+        pub const opcode: u8 = request_opcode;
+        pub const response_kind: protocol.ResponseKind = kind;
+        pub const Reply = u8;
+
+        pub fn encode(_: @This(), _: *Writer, _: Endian) !void {}
+
+        pub fn decode(_: Allocator, bytes: []const u8, _: Endian) !Reply {
+            if (bytes.len != 32 or bytes[0] != 1) return error.InvalidPacket;
+            return bytes[8];
+        }
+
+        pub fn isFinalReply(_: Reply) bool {
+            return false;
+        }
+    };
+}
+
+const TestSingleRequest = testReplyRequestType(.single, 200);
+const TestMultipleRequest = testReplyRequestType(.multiple, 201);
+
+fn initTestClient(allocator: Allocator) Client {
+    return .{
+        .allocator = allocator,
+        .client_id = 1,
+        .byte_order = .little,
+        .connection = undefined,
+        .setup = undefined,
+        .inbox = Inbox.init(allocator, .little),
+    };
+}
+
+fn makeClientTestPacket(
+    response_type: u8,
+    sequence: u16,
+    value: u8,
+) [32]u8 {
+    var bytes: [32]u8 = @splat(0);
+    bytes[0] = response_type;
+    bytes[2] = @truncate(sequence);
+    bytes[3] = @truncate(sequence >> 8);
+
+    if (response_type == 0) {
+        bytes[1] = value;
+    } else {
+        bytes[8] = value;
+    }
+
+    return bytes;
+}
+
+test "Client wait decodes and consumes a single reply" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequest(.single);
+    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
+
+    const bytes = makeClientTestPacket(1, @truncate(sequence), 0x5a);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var response = try client.wait(cookie);
+    defer response.deinit();
+
+    try std.testing.expect(std.meta.activeTag(response.result) == .reply);
+    try std.testing.expectEqual(@as(u8, 0x5a), response.result.reply);
+    try std.testing.expectError(error.InvalidCookie, client.wait(cookie));
+}
+
+test "Client wait reports completion of a no-reply request" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequest(.no_reply);
+    const following = try client.inbox.registerRequest(.single);
+    const cookie = makeCookie(xproto.MapWindow, client.client_id, sequence);
+
+    const bytes = makeClientTestPacket(2, @truncate(following), 0);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var response = try client.wait(cookie);
+    defer response.deinit();
+
+    try std.testing.expect(std.meta.activeTag(response.result) == .success);
+}
+
+test "Client wait returns multiple replies before done" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequest(.multiple);
+    const following = try client.inbox.registerRequest(.no_reply);
+    const cookie = makeCookie(TestMultipleRequest, client.client_id, sequence);
+
+    const first_packet = makeClientTestPacket(1, @truncate(sequence), 0x11);
+    var first_reader = Io.Reader.fixed(&first_packet);
+    try client.inbox.receive(&first_reader);
+
+    const second_packet = makeClientTestPacket(1, @truncate(sequence), 0x22);
+    var second_reader = Io.Reader.fixed(&second_packet);
+    try client.inbox.receive(&second_reader);
+
+    const event = makeClientTestPacket(2, @truncate(following), 0);
+    var event_reader = Io.Reader.fixed(&event);
+    try client.inbox.receive(&event_reader);
+
+    var first_response = try client.wait(cookie);
+    defer first_response.deinit();
+    try std.testing.expect(std.meta.activeTag(first_response.result) == .reply);
+    try std.testing.expectEqual(@as(u8, 0x11), first_response.result.reply);
+
+    var second_response = try client.wait(cookie);
+    defer second_response.deinit();
+    try std.testing.expect(std.meta.activeTag(second_response.result) == .reply);
+    try std.testing.expectEqual(@as(u8, 0x22), second_response.result.reply);
+
+    var done_response = try client.wait(cookie);
+    defer done_response.deinit();
+    try std.testing.expect(std.meta.activeTag(done_response.result) == .done);
+
+    try std.testing.expectError(error.InvalidCookie, client.wait(cookie));
+}
+
+test "Client wait returns decoded X11 errors" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequest(.single);
+    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
+
+    const bytes = makeClientTestPacket(0, @truncate(sequence), 3);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var response = try client.wait(cookie);
+    defer response.deinit();
+
+    try std.testing.expect(std.meta.activeTag(response.result) == .x11_error);
+    try std.testing.expectEqual(@as(u8, 3), response.result.x11_error.code);
+}
+
+test "Client rejects foreign Cookies and repeated discard" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequest(.single);
+    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
+    const foreign_cookie = makeCookie(TestSingleRequest, 2, sequence);
+
+    try std.testing.expectError(error.InvalidCookie, client.wait(foreign_cookie));
+
+    try client.discard(cookie);
+    try std.testing.expectError(error.InvalidCookie, client.discard(cookie));
 }
