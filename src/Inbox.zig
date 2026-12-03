@@ -58,7 +58,7 @@ pub const Event = struct {
 /// The current state of an application request.
 ///
 /// A `.packet` pointer remains valid only until the Inbox is mutated. The
-/// caller must decode it before calling `consumeResponse`, `receive`, or any
+/// caller must decode it before calling `consume`, `receive`, or any
 /// other operation that can mutate the Inbox.
 pub const RequestState = union(enum) {
     pending,
@@ -72,7 +72,6 @@ const Entry = struct {
     kind: RequestKind,
     synchronization: bool = false,
     discarded: bool = false,
-    terminal: bool = false,
     responses: std.ArrayList(Packet) = .empty,
     response_head: usize = 0,
 
@@ -86,29 +85,6 @@ const Entry = struct {
 
     fn hasResponses(self: *const Entry) bool {
         return self.response_head < self.responses.items.len;
-    }
-
-    fn isComplete(self: *const Entry, sequence: u64, requests_done: u64) bool {
-        return self.terminal or sequence <= requests_done;
-    }
-
-    fn compactResponses(self: *Entry) void {
-        const len = self.responses.items.len;
-        const head = self.response_head;
-        if (head == 0) return;
-
-        if (head == len) {
-            self.responses.items = self.responses.items[0..0];
-            self.response_head = 0;
-            return;
-        }
-
-        const remaining = len - head;
-        if (head < 64 or head < remaining) return;
-
-        @memmove(self.responses.items[0..remaining], self.responses.items[head..]);
-        self.responses.items = self.responses.items[0..remaining];
-        self.response_head = 0;
     }
 };
 
@@ -168,7 +144,7 @@ pub fn deinit(self: *Inbox) void {
 
 /// Returns true when a GetInputFocus synchronization request must be queued
 /// before another application request can safely be assigned.
-pub fn needsSynchronization(self: *const Inbox) bool {
+pub fn needsSync(self: *const Inbox) bool {
     if (self.synchronization_sequence != null) return false;
     return self.requests_sent - self.sequence_anchor >= synchronization_threshold;
 }
@@ -176,7 +152,7 @@ pub fn needsSynchronization(self: *const Inbox) bool {
 /// Assigns and registers the next application request sequence.
 ///
 /// The caller must first register a synchronization request when
-/// `needsSynchronization()` is true. The unread sequence distance is bounded
+/// `needsSync()` is true. The unread sequence distance is bounded
 /// below 65,536 until the synchronization response establishes a new epoch.
 pub fn registerRequest(self: *Inbox, kind: RequestKind) !u64 {
     const distance = self.requests_sent - self.sequence_anchor;
@@ -184,7 +160,7 @@ pub fn registerRequest(self: *Inbox, kind: RequestKind) !u64 {
         if (self.synchronization_sequence != null) return error.SynchronizationPending;
         return error.SynchronizationRequired;
     }
-    if (self.needsSynchronization()) return error.SynchronizationRequired;
+    if (self.needsSync()) return error.SynchronizationRequired;
 
     const sequence = try self.nextSequence();
     try self.entries.putNoClobber(self.allocator, sequence, .{ .kind = kind });
@@ -197,7 +173,7 @@ pub fn registerRequest(self: *Inbox, kind: RequestKind) !u64 {
 /// The Client uses this both for sequence-window maintenance and to establish
 /// completion of requests that do not have replies. Only one barrier may be
 /// outstanding. The reply or X11 error is consumed internally by `receive`.
-pub fn registerSynchronization(self: *Inbox) !u64 {
+pub fn registerSync(self: *Inbox) !u64 {
     if (self.synchronization_sequence != null) return error.SynchronizationPending;
     if (self.requests_sent - self.sequence_anchor >= maximum_unread_sequence_distance) {
         return error.SequenceWindowFull;
@@ -232,14 +208,14 @@ pub fn receive(self: *Inbox, reader: *Reader) !void {
     const is_keymap = is_event and response_type == 11;
     const has_sequence = !is_keymap;
 
-    const extra_len = try packetExtraLength(
+    const extra_len = try extraLength(
         &header,
         is_reply or (is_event and response_type == 35),
         self.byte_order,
     );
 
     const sequence: ?u64 = if (has_sequence)
-        try self.reconstructSequence(readU16(&header, 2, self.byte_order))
+        try self.reconstructSeq(readU16(&header, 2, self.byte_order))
     else
         null;
 
@@ -269,7 +245,6 @@ pub fn receive(self: *Inbox, reader: *Reader) !void {
         return;
     }
 
-    if (entry.terminal) return error.UnexpectedPacket;
     if (full_sequence <= self.requests_done) return error.PacketAfterCompletion;
     if (entry.kind == .no_reply and is_reply) return error.UnexpectedReply;
     if (entry.kind == .single and entry.hasResponses()) return error.DuplicateReply;
@@ -279,12 +254,11 @@ pub fn receive(self: *Inbox, reader: *Reader) !void {
     try entry.responses.append(self.allocator, packet);
 
     if (is_error or entry.kind == .single) {
-        entry.terminal = true;
         self.advanceDone(full_sequence);
     }
 }
 
-fn reconstructSequence(self: *Inbox, wire_sequence: u16) !u64 {
+fn reconstructSeq(self: *Inbox, wire_sequence: u16) !u64 {
     const base = self.sequence_anchor & ~@as(u64, 0xffff);
     var sequence = base | wire_sequence;
 
@@ -310,7 +284,7 @@ fn readEvent(
     sequence: ?u64,
     extra_len: usize,
 ) !Event {
-    const total_len = try packetTotalLength(extra_len);
+    const total_len = try totalLength(extra_len);
     const bytes = try self.allocator.alloc(u8, total_len);
     errdefer self.allocator.free(bytes);
 
@@ -333,7 +307,7 @@ fn readPacket(
     sequence: u64,
     extra_len: usize,
 ) !Packet {
-    const total_len = try packetTotalLength(extra_len);
+    const total_len = try totalLength(extra_len);
     const bytes = try self.allocator.alloc(u8, total_len);
     errdefer self.allocator.free(bytes);
 
@@ -348,7 +322,7 @@ fn readPacket(
     };
 }
 
-fn packetExtraLength(
+fn extraLength(
     header: *const [32]u8,
     has_length: bool,
     byte_order: Endian,
@@ -362,7 +336,7 @@ fn packetExtraLength(
     return extra_len;
 }
 
-fn packetTotalLength(extra_len: usize) !usize {
+fn totalLength(extra_len: usize) !usize {
     if (extra_len > std.math.maxInt(usize) - 32) return error.PacketTooLarge;
     return 32 + extra_len;
 }
@@ -387,23 +361,16 @@ fn readU32(bytes: *const [32]u8, offset: usize, byte_order: Endian) u32 {
     };
 }
 
-/// Returns the first unread reply/error packet for a request, if one is queued.
-pub fn peekResponse(self: *const Inbox, sequence: u64) ?*const Packet {
-    const entry = self.entries.getPtr(sequence) orelse return null;
-    if (entry.discarded or entry.synchronization or !entry.hasResponses()) return null;
-    return &entry.responses.items[entry.response_head];
-}
-
 /// Returns the current state of an application request.
-pub fn requestState(self: *const Inbox, sequence: u64) !RequestState {
+pub fn status(self: *const Inbox, sequence: u64) !RequestState {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
     if (entry.discarded or entry.synchronization) return error.InvalidSequence;
     if (entry.hasResponses()) return .{ .packet = &entry.responses.items[entry.response_head] };
 
     return switch (entry.kind) {
-        .no_reply => if (entry.isComplete(sequence, self.requests_done)) .success else .pending,
-        .single => if (entry.isComplete(sequence, self.requests_done)) .missing_reply else .pending,
-        .multiple => if (entry.isComplete(sequence, self.requests_done)) .done else .pending,
+        .no_reply => if (sequence <= self.requests_done) .success else .pending,
+        .single => if (sequence <= self.requests_done) .missing_reply else .pending,
+        .multiple => if (sequence <= self.requests_done) .done else .pending,
     };
 }
 
@@ -412,7 +379,7 @@ pub fn requestState(self: *const Inbox, sequence: u64) !RequestState {
 /// Single-response requests are retired after their only packet is consumed.
 /// Multiple-response requests remain registered until `finish` observes their
 /// completed state. An X11 error is terminal for every request kind.
-pub fn consumeResponse(self: *Inbox, sequence: u64) !void {
+pub fn consume(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
     if (entry.discarded or entry.synchronization or !entry.hasResponses()) {
         return error.NoResponseAvailable;
@@ -425,7 +392,7 @@ pub fn consumeResponse(self: *Inbox, sequence: u64) !void {
 
     const has_more = entry.hasResponses();
     const should_remove = !has_more and (packet_kind == .x11_error or entry.kind == .single);
-    entry.compactResponses();
+    compact(&entry.responses, &entry.response_head);
 
     if (should_remove) {
         self.removeEntry(sequence);
@@ -435,8 +402,8 @@ pub fn consumeResponse(self: *Inbox, sequence: u64) !void {
 /// Marks a decoded multiple-response packet as the final reply.
 ///
 /// Call this after decoding and before consuming that packet. The final packet
-/// is still returned as `.packet`; the next `requestState` returns `.done`.
-pub fn markFinalReply(self: *Inbox, sequence: u64) !void {
+/// is still returned as `.packet`; the next `status` returns `.done`.
+pub fn markFinal(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
     if (entry.discarded or entry.synchronization or entry.kind != .multiple) {
         return error.InvalidRequestKind;
@@ -446,7 +413,6 @@ pub fn markFinalReply(self: *Inbox, sequence: u64) !void {
         return error.InvalidPacket;
     }
 
-    entry.terminal = true;
     self.advanceDone(sequence);
 }
 
@@ -458,18 +424,18 @@ pub fn finish(self: *Inbox, sequence: u64) !void {
         return error.InvalidRequestKind;
     }
     if (entry.hasResponses()) return error.ResponsesPending;
-    if (!entry.isComplete(sequence, self.requests_done)) return error.RequestPending;
+    if (sequence > self.requests_done) return error.RequestPending;
     self.removeEntry(sequence);
 }
 
 /// Consumes a terminal no-reply success or a single request's missing-reply
-/// result. Packet results must instead be consumed with `consumeResponse`.
+/// result. Packet results must instead be consumed with `consume`.
 pub fn finishResult(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
     if (entry.discarded or entry.synchronization or entry.hasResponses()) {
         return error.InvalidState;
     }
-    if (!entry.isComplete(sequence, self.requests_done)) return error.RequestPending;
+    if (sequence > self.requests_done) return error.RequestPending;
     if (entry.kind == .multiple) return error.InvalidRequestKind;
     self.removeEntry(sequence);
 }
@@ -480,7 +446,7 @@ pub fn discard(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
     if (entry.discarded or entry.synchronization) return error.InvalidSequence;
 
-    if (sequence <= self.requests_done or entry.isComplete(sequence, self.requests_done)) {
+    if (sequence <= self.requests_done) {
         self.removeEntry(sequence);
         return;
     }
@@ -495,7 +461,7 @@ pub fn discard(self: *Inbox, sequence: u64) !void {
     entry.response_head = 0;
     entry.discarded = true;
 
-    self.heapPushAssumeCapacity(sequence);
+    self.pushDiscarded(sequence);
 }
 
 /// Transfers the oldest queued event to the caller. The caller owns the
@@ -506,27 +472,27 @@ pub fn popEvent(self: *Inbox) ?Event {
     const event = self.events.items[self.event_head];
     self.events.items[self.event_head] = undefined;
     self.event_head += 1;
-    self.compactEvents();
+    compact(&self.events, &self.event_head);
     return event;
 }
 
-fn compactEvents(self: *Inbox) void {
-    const len = self.events.items.len;
-    const head = self.event_head;
-    if (head == 0) return;
+fn compact(items: anytype, head: *usize) void {
+    const len = items.items.len;
+    const consumed = head.*;
+    if (consumed == 0) return;
 
-    if (head == len) {
-        self.events.items = self.events.items[0..0];
-        self.event_head = 0;
+    if (consumed == len) {
+        items.items = items.items[0..0];
+        head.* = 0;
         return;
     }
 
-    const remaining = len - head;
-    if (head < 64 or head < remaining) return;
+    const remaining = len - consumed;
+    if (consumed < 64 or consumed < remaining) return;
 
-    @memmove(self.events.items[0..remaining], self.events.items[head..]);
-    self.events.items = self.events.items[0..remaining];
-    self.event_head = 0;
+    @memmove(items.items[0..remaining], items.items[consumed..]);
+    items.items = items.items[0..remaining];
+    head.* = 0;
 }
 
 fn advanceDone(self: *Inbox, sequence: u64) void {
@@ -537,12 +503,12 @@ fn advanceDone(self: *Inbox, sequence: u64) void {
 fn retireDiscarded(self: *Inbox) void {
     while (self.discarded_sequences.items.len != 0) {
         if (self.discarded_sequences.items[0] > self.requests_done) break;
-        const sequence = self.heapPopMin();
+        const sequence = self.popDiscarded();
         self.removeEntry(sequence);
     }
 }
 
-fn heapPushAssumeCapacity(self: *Inbox, sequence: u64) void {
+fn pushDiscarded(self: *Inbox, sequence: u64) void {
     self.discarded_sequences.appendAssumeCapacity(sequence);
 
     var index = self.discarded_sequences.items.len - 1;
@@ -554,7 +520,7 @@ fn heapPushAssumeCapacity(self: *Inbox, sequence: u64) void {
     }
 }
 
-fn heapPopMin(self: *Inbox) u64 {
+fn popDiscarded(self: *Inbox) u64 {
     const minimum = self.discarded_sequences.items[0];
     const last_index = self.discarded_sequences.items.len - 1;
     const last = self.discarded_sequences.items[last_index];
@@ -639,13 +605,13 @@ test "single reply is retained until consumed" {
     var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    const state = try inbox.requestState(sequence);
+    const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try std.testing.expectEqual(PacketKind.reply, state.packet.kind);
     try std.testing.expectEqual(sequence, state.packet.sequence);
 
-    try inbox.consumeResponse(sequence);
-    try std.testing.expectError(error.InvalidSequence, inbox.requestState(sequence));
+    try inbox.consume(sequence);
+    try std.testing.expectError(error.InvalidSequence, inbox.status(sequence));
 }
 
 test "single request completion without a reply is reported" {
@@ -659,7 +625,7 @@ test "single request completion without a reply is reported" {
     try inbox.receive(&reader);
 
     try std.testing.expectEqual(@as(u64, first), inbox.requests_done);
-    const state = try inbox.requestState(first);
+    const state = try inbox.status(first);
     try std.testing.expect(std.meta.activeTag(state) == .missing_reply);
     try inbox.finishResult(first);
 }
@@ -676,11 +642,11 @@ test "no-reply request completes only before the observed event sequence" {
     try inbox.receive(&reader);
 
     try std.testing.expectEqual(@as(u64, 1), inbox.requests_done);
-    const first_state = try inbox.requestState(first);
+    const first_state = try inbox.status(first);
     try std.testing.expect(std.meta.activeTag(first_state) == .success);
     try inbox.finishResult(first);
 
-    const second_state = try inbox.requestState(2);
+    const second_state = try inbox.status(2);
     try std.testing.expect(std.meta.activeTag(second_state) == .pending);
 }
 
@@ -697,16 +663,16 @@ test "multiple replies preserve FIFO order and finish after completion" {
     var second_reader = Reader.fixed(&second_bytes);
     try inbox.receive(&second_reader);
 
-    var state = try inbox.requestState(sequence);
+    var state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
-    try inbox.consumeResponse(sequence);
+    try inbox.consume(sequence);
 
-    state = try inbox.requestState(sequence);
+    state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
-    try inbox.markFinalReply(sequence);
-    try inbox.consumeResponse(sequence);
+    try inbox.markFinal(sequence);
+    try inbox.consume(sequence);
 
-    state = try inbox.requestState(sequence);
+    state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .done);
     try inbox.finish(sequence);
 }
@@ -720,11 +686,11 @@ test "X11 errors are terminal for single requests" {
     var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    const state = try inbox.requestState(sequence);
+    const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try std.testing.expectEqual(PacketKind.x11_error, state.packet.kind);
-    try inbox.consumeResponse(sequence);
-    try std.testing.expectError(error.InvalidSequence, inbox.requestState(sequence));
+    try inbox.consume(sequence);
+    try std.testing.expectError(error.InvalidSequence, inbox.status(sequence));
 }
 
 test "discard suppresses late replies and retires on later sequence progress" {
@@ -810,7 +776,7 @@ test "sequence reconstruction crosses the 16-bit boundary" {
     var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    const state = try inbox.requestState(sequence);
+    const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try std.testing.expectEqual(sequence, state.packet.sequence);
 }
@@ -820,7 +786,7 @@ test "an explicit synchronization completes earlier no-reply requests" {
     defer inbox.deinit();
 
     const request = try inbox.registerRequest(.no_reply);
-    const synchronization = try inbox.registerSynchronization();
+    const synchronization = try inbox.registerSync();
     try std.testing.expectEqual(@as(u64, 2), synchronization);
 
     const following = try inbox.registerRequest(.single);
@@ -831,7 +797,7 @@ test "an explicit synchronization completes earlier no-reply requests" {
     try inbox.receive(&reader);
 
     try std.testing.expectEqual(synchronization, inbox.requests_done);
-    const state = try inbox.requestState(request);
+    const state = try inbox.status(request);
     try std.testing.expect(std.meta.activeTag(state) == .success);
     try inbox.finishResult(request);
 }
@@ -842,15 +808,15 @@ test "synchronization is requested before a sequence wrap can become ambiguous" 
 
     inbox.requests_sent = synchronization_threshold;
     inbox.sequence_anchor = 0;
-    try std.testing.expect(inbox.needsSynchronization());
+    try std.testing.expect(inbox.needsSync());
     try std.testing.expectError(
         error.SynchronizationRequired,
         inbox.registerRequest(.single),
     );
 
-    const synchronization = try inbox.registerSynchronization();
+    const synchronization = try inbox.registerSync();
     try std.testing.expectEqual(synchronization_threshold + 1, synchronization);
-    try std.testing.expect(!inbox.needsSynchronization());
+    try std.testing.expect(!inbox.needsSync());
 
     const application = try inbox.registerRequest(.single);
     try std.testing.expectEqual(synchronization_threshold + 2, application);
@@ -876,9 +842,9 @@ test "synchronization reconstructs its reply across the 16-bit boundary" {
     const anchor: u64 = 0xffff;
     inbox.sequence_anchor = anchor;
     inbox.requests_sent = anchor + synchronization_threshold;
-    try std.testing.expect(inbox.needsSynchronization());
+    try std.testing.expect(inbox.needsSync());
 
-    const synchronization = try inbox.registerSynchronization();
+    const synchronization = try inbox.registerSync();
     try std.testing.expectEqual(anchor + synchronization_threshold + 1, synchronization);
     const following = try inbox.registerRequest(.single);
     try std.testing.expectEqual(synchronization + 1, following);
@@ -891,7 +857,7 @@ test "synchronization reconstructs its reply across the 16-bit boundary" {
     try std.testing.expectEqual(synchronization, inbox.requests_done);
     try std.testing.expect(inbox.synchronization_sequence == null);
 
-    const following_state = try inbox.requestState(following);
+    const following_state = try inbox.status(following);
     try std.testing.expect(std.meta.activeTag(following_state) == .pending);
 
     const next = try inbox.registerRequest(.no_reply);
@@ -903,7 +869,7 @@ test "synchronization X11 errors clear the barrier and advance completion" {
     defer inbox.deinit();
 
     const earlier = try inbox.registerRequest(.no_reply);
-    const synchronization = try inbox.registerSynchronization();
+    const synchronization = try inbox.registerSync();
     const following = try inbox.registerRequest(.single);
 
     const bytes = makeError(@truncate(synchronization), .little);
@@ -913,15 +879,47 @@ test "synchronization X11 errors clear the barrier and advance completion" {
     try std.testing.expectEqual(synchronization, inbox.requests_done);
     try std.testing.expect(inbox.synchronization_sequence == null);
 
-    const earlier_state = try inbox.requestState(earlier);
+    const earlier_state = try inbox.status(earlier);
     try std.testing.expect(std.meta.activeTag(earlier_state) == .success);
     try inbox.finishResult(earlier);
 
-    const following_state = try inbox.requestState(following);
+    const following_state = try inbox.status(following);
     try std.testing.expect(std.meta.activeTag(following_state) == .pending);
 
     const next = try inbox.registerRequest(.no_reply);
     try std.testing.expectEqual(synchronization + 2, next);
+}
+
+test "synchronization completes a multiple request after its replies" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const request = try inbox.registerRequest(.multiple);
+    const synchronization = try inbox.registerSynchronization();
+
+    const first = makeReply(@truncate(request), .little);
+    var first_reader = Reader.fixed(&first);
+    try inbox.receive(&first_reader);
+
+    const second = makeReply(@truncate(request), .little);
+    var second_reader = Reader.fixed(&second);
+    try inbox.receive(&second_reader);
+
+    const barrier = makeReply(@truncate(synchronization), .little);
+    var barrier_reader = Reader.fixed(&barrier);
+    try inbox.receive(&barrier_reader);
+
+    var state = try inbox.status(request);
+    try std.testing.expect(std.meta.activeTag(state) == .packet);
+    try inbox.consumeResponse(request);
+
+    state = try inbox.status(request);
+    try std.testing.expect(std.meta.activeTag(state) == .packet);
+    try inbox.consumeResponse(request);
+
+    state = try inbox.status(request);
+    try std.testing.expect(std.meta.activeTag(state) == .done);
+    try inbox.finish(request);
 }
 
 test "reply length and payload are retained exactly" {
@@ -941,7 +939,7 @@ test "reply length and payload are retained exactly" {
     var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    const state = try inbox.requestState(sequence);
+    const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try std.testing.expectEqual(@as(usize, 36), state.packet.bytes.len);
     try std.testing.expectEqualSlices(u8, &.{ 0xde, 0xad, 0xbe, 0xef }, state.packet.bytes[32..]);
@@ -957,7 +955,7 @@ test "X11 error packets are fixed-size even when header byte four is nonzero" {
     var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    const state = try inbox.requestState(sequence);
+    const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try std.testing.expectEqual(@as(usize, 32), state.packet.bytes.len);
 }
@@ -971,7 +969,7 @@ test "big-endian reply sequences are decoded correctly" {
     var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    const state = try inbox.requestState(sequence);
+    const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try std.testing.expectEqual(sequence, state.packet.sequence);
 }
@@ -1007,7 +1005,7 @@ test "synchronization cannot push an already full sequence window past one epoch
 
     try std.testing.expectError(
         error.SequenceWindowFull,
-        inbox.registerSynchronization(),
+        inbox.registerSync(),
     );
 }
 

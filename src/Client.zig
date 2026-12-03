@@ -43,6 +43,10 @@ pub const Event = Inbox.Event;
 pub const OpenOptions = struct {
     /// Byte order used by the X11 connection and all subsequent requests.
     byte_order: Endian = .native,
+    /// Optional X11 authorization protocol name.
+    authorization_protocol_name: []const u8 = "",
+    /// Data associated with the selected authorization protocol.
+    authorization_protocol_data: []const u8 = "",
 };
 
 allocator: Allocator,
@@ -66,14 +70,18 @@ pub fn openWithOptions(
     display: Display,
     options: OpenOptions,
 ) !Client {
-    const client_id = try allocateClientId();
+    const client_id = try newClientId();
 
     var connection = try Connection.open(allocator, io, display);
     errdefer connection.close();
 
     var setup = try Handshake.perform(
         allocator,
-        .{ .byte_order = options.byte_order },
+        .{
+            .byte_order = options.byte_order,
+            .authorization_protocol_name = options.authorization_protocol_name,
+            .authorization_protocol_data = options.authorization_protocol_data,
+        },
         &connection,
     );
     errdefer setup.deinit();
@@ -112,7 +120,7 @@ pub fn close(self: *Client) void {
 /// is inserted automatically before the 16-bit wire sequence can become
 /// ambiguous.
 pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
-    try self.checkUsable();
+    try self.checkReady();
 
     const RequestType = @TypeOf(request);
     protocol.validateRequest(RequestType);
@@ -122,17 +130,17 @@ pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
 
     try RequestType.encode(request, &encoded.writer, self.byte_order);
     const bytes = encoded.written();
-    try self.validateEncodedRequest(RequestType, bytes);
+    try self.validateBytes(RequestType, bytes);
 
     const sequence = try self.registerRequest(RequestType.response_kind);
-    self.writeToConnection(bytes) catch |err| return err;
+    self.writeBytes(bytes) catch |err| return err;
 
     return makeCookie(RequestType, self.client_id, sequence);
 }
 
 /// Flushes all queued requests to the X server.
 pub fn flush(self: *Client) !void {
-    try self.checkUsable();
+    try self.checkReady();
 
     self.connection.writer().flush() catch |err| {
         self.failure = err;
@@ -144,26 +152,26 @@ pub fn flush(self: *Client) !void {
 ///
 /// For multiple-response requests, each call returns one reply. Once all
 /// replies have arrived and been consumed, a subsequent call returns `.done`.
-pub fn wait(self: *Client, cookie: anytype) !CookieResponse(@TypeOf(cookie)) {
-    try self.checkUsable();
+pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
+    try self.checkReady();
 
     const CookieType = @TypeOf(cookie);
     const RequestType = CookieType.Request;
-    const sequence = try self.validateCookie(cookie);
+    const sequence = try self.cookieSeq(cookie);
 
     var flushed = false;
     while (true) {
-        const state = self.inbox.requestState(sequence) catch |err| {
+        const state = self.inbox.status(sequence) catch |err| {
             if (err == error.InvalidSequence) return error.InvalidCookie;
             return err;
         };
 
         switch (state) {
             .pending => {
-                if (self.shouldEnqueueWaitSynchronization(RequestType)) {
-                    // No-reply requests have no success packet. A synchronization
-                    // reply establishes completion even when no other traffic arrives.
-                    try self.enqueueSynchronization();
+                if (self.needsWaitSync(RequestType)) {
+                    // No-reply and multiple-response requests may need a barrier
+                    // to establish completion when no further packet arrives.
+                    try self.queueSync();
                     flushed = false;
                 }
 
@@ -171,7 +179,7 @@ pub fn wait(self: *Client, cookie: anytype) !CookieResponse(@TypeOf(cookie)) {
                     try self.flush();
                     flushed = true;
                 }
-                try self.receiveNext();
+                try self.receive();
             },
             .packet => |packet| {
                 if (packet.kind == .x11_error) {
@@ -183,7 +191,7 @@ pub fn wait(self: *Client, cookie: anytype) !CookieResponse(@TypeOf(cookie)) {
                         return err;
                     };
 
-                    try self.inbox.consumeResponse(sequence);
+                    try self.inbox.consume(sequence);
                     return .{
                         .allocator = self.allocator,
                         .result = .{ .x11_error = x11_error },
@@ -210,12 +218,12 @@ pub fn wait(self: *Client, cookie: anytype) !CookieResponse(@TypeOf(cookie)) {
                     if (comptime RequestType.response_kind == .multiple) {
                         if (comptime @hasDecl(RequestType, "isFinalReply")) {
                             if (RequestType.isFinalReply(reply)) {
-                                try self.inbox.markFinalReply(sequence);
+                                try self.inbox.markFinal(sequence);
                             }
                         }
                     }
 
-                    try self.inbox.consumeResponse(sequence);
+                    try self.inbox.consume(sequence);
                     return .{
                         .allocator = self.allocator,
                         .result = .{ .reply = reply },
@@ -255,8 +263,8 @@ pub fn wait(self: *Client, cookie: anytype) !CookieResponse(@TypeOf(cookie)) {
 /// Discards a request's buffered and future responses without cancelling it
 /// on the X server. The Cookie becomes invalid immediately.
 pub fn discard(self: *Client, cookie: anytype) !void {
-    try self.checkUsable();
-    const sequence = try self.validateCookie(cookie);
+    try self.checkReady();
+    const sequence = try self.cookieSeq(cookie);
     self.inbox.discard(sequence) catch |err| {
         if (err == error.InvalidSequence) return error.InvalidCookie;
         return err;
@@ -267,18 +275,18 @@ pub fn discard(self: *Client, cookie: anytype) !void {
 ///
 /// The returned Event owns its bytes and remains valid after Client.close().
 pub fn waitEvent(self: *Client) !Event {
-    try self.checkUsable();
+    try self.checkReady();
 
     if (self.inbox.popEvent()) |event| return event;
 
     try self.flush();
     while (true) {
-        try self.receiveNext();
+        try self.receive();
         if (self.inbox.popEvent()) |event| return event;
     }
 }
 
-fn allocateClientId() !u64 {
+fn newClientId() !u64 {
     while (true) {
         const current = next_client_id.load(.monotonic);
         if (current == 0 or current == std.math.maxInt(u64)) {
@@ -304,11 +312,11 @@ fn makeCookie(
     return @fromBackingInt(@intCast(value));
 }
 
-fn CookieResponse(comptime CookieType: type) type {
+fn responseOf(comptime CookieType: type) type {
     return CookieType.Response;
 }
 
-fn validateCookie(self: *const Client, cookie: anytype) !u64 {
+fn cookieSeq(self: *const Client, cookie: anytype) !u64 {
     const value: u128 = @backingInt(cookie);
     const client_id: u64 = @truncate(value >> 64);
     const sequence: u64 = @truncate(value);
@@ -319,7 +327,7 @@ fn validateCookie(self: *const Client, cookie: anytype) !u64 {
     return sequence;
 }
 
-fn shouldEnqueueWaitSynchronization(
+fn needsWaitSync(
     self: *const Client,
     comptime RequestType: type,
 ) bool {
@@ -329,7 +337,7 @@ fn shouldEnqueueWaitSynchronization(
     };
 }
 
-fn validateEncodedRequest(
+fn validateBytes(
     self: *const Client,
     comptime RequestType: type,
     bytes: []const u8,
@@ -352,8 +360,8 @@ fn validateEncodedRequest(
 
 fn registerRequest(self: *Client, kind: protocol.ResponseKind) !u64 {
     while (true) {
-        if (self.inbox.needsSynchronization()) {
-            try self.enqueueSynchronization();
+        if (self.inbox.needsSync()) {
+            try self.queueSync();
         }
 
         const inbox_kind: Inbox.RequestKind = switch (kind) {
@@ -367,7 +375,7 @@ fn registerRequest(self: *Client, kind: protocol.ResponseKind) !u64 {
                 error.SynchronizationPending, error.SynchronizationRequired => {
                     try self.flush();
                     while (self.inbox.synchronization_sequence != null) {
-                        try self.receiveNext();
+                        try self.receive();
                     }
                     continue;
                 },
@@ -378,8 +386,8 @@ fn registerRequest(self: *Client, kind: protocol.ResponseKind) !u64 {
     }
 }
 
-fn enqueueSynchronization(self: *Client) !void {
-    _ = try self.inbox.registerSynchronization();
+fn queueSync(self: *Client) !void {
+    _ = try self.inbox.registerSync();
 
     var bytes: [4]u8 = undefined;
     var writer = Writer.fixed(&bytes);
@@ -388,24 +396,24 @@ fn enqueueSynchronization(self: *Client) !void {
         return err;
     };
 
-    self.writeToConnection(writer.buffered()) catch |err| return err;
+    self.writeBytes(writer.buffered()) catch |err| return err;
 }
 
-fn writeToConnection(self: *Client, bytes: []const u8) !void {
+fn writeBytes(self: *Client, bytes: []const u8) !void {
     self.connection.writer().writeAll(bytes) catch |err| {
         self.failure = err;
         return err;
     };
 }
 
-fn receiveNext(self: *Client) !void {
+fn receive(self: *Client) !void {
     self.inbox.receive(self.connection.reader()) catch |err| {
         self.failure = err;
         return err;
     };
 }
 
-fn checkUsable(self: *const Client) !void {
+fn checkReady(self: *const Client) !void {
     if (self.closed) return error.ClientClosed;
     if (self.failure) |err| return err;
 }
@@ -497,14 +505,14 @@ test "no-reply and multiple waits request synchronization when needed" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
 
-    try std.testing.expect(client.shouldEnqueueWaitSynchronization(xproto.MapWindow));
-    try std.testing.expect(!client.shouldEnqueueWaitSynchronization(TestSingleRequest));
-    try std.testing.expect(client.shouldEnqueueWaitSynchronization(TestMultipleRequest));
+    try std.testing.expect(client.needsWaitSync(xproto.MapWindow));
+    try std.testing.expect(!client.needsWaitSync(TestSingleRequest));
+    try std.testing.expect(client.needsWaitSync(TestMultipleRequest));
 
-    const synchronization = try client.inbox.registerSynchronization();
+    const synchronization = try client.inbox.registerSync();
     try std.testing.expectEqual(@as(u64, 1), synchronization);
-    try std.testing.expect(!client.shouldEnqueueWaitSynchronization(xproto.MapWindow));
-    try std.testing.expect(!client.shouldEnqueueWaitSynchronization(TestMultipleRequest));
+    try std.testing.expect(!client.needsWaitSync(xproto.MapWindow));
+    try std.testing.expect(!client.needsWaitSync(TestMultipleRequest));
 }
 
 fn makeClientTestPacket(
