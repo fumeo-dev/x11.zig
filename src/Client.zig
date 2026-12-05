@@ -132,7 +132,7 @@ pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
     const bytes = encoded.written();
     try self.validateBytes(RequestType, bytes);
 
-    const sequence = try self.registerRequest(RequestType.response_kind);
+    const sequence = try self.registerRequest(RequestType);
     self.writeBytes(bytes) catch |err| return err;
 
     return makeCookie(RequestType, self.client_id, sequence);
@@ -317,11 +317,15 @@ fn responseOf(comptime CookieType: type) type {
 }
 
 fn cookieSeq(self: *const Client, cookie: anytype) !u64 {
+    const CookieType = @TypeOf(cookie);
     const value: u128 = @backingInt(cookie);
     const client_id: u64 = @truncate(value >> 64);
     const sequence: u64 = @truncate(value);
 
     if (client_id != self.client_id or sequence == 0) {
+        return error.InvalidCookie;
+    }
+    if (!self.inbox.matchesRequestIdentity(sequence, @typeName(CookieType.Request))) {
         return error.InvalidCookie;
     }
     return sequence;
@@ -358,19 +362,22 @@ fn validateBytes(
     }
 }
 
-fn registerRequest(self: *Client, kind: protocol.ResponseKind) !u64 {
+fn registerRequest(self: *Client, comptime RequestType: type) !u64 {
     while (true) {
         if (self.inbox.needsSync()) {
             try self.queueSync();
         }
 
-        const inbox_kind: Inbox.RequestKind = switch (kind) {
+        const inbox_kind: Inbox.RequestKind = switch (RequestType.response_kind) {
             .no_reply => .no_reply,
             .single => .single,
             .multiple => .multiple,
         };
 
-        const sequence = self.inbox.registerRequest(inbox_kind) catch |err| {
+        const sequence = self.inbox.registerRequestWithIdentity(
+            inbox_kind,
+            @typeName(RequestType),
+        ) catch |err| {
             switch (err) {
                 error.SynchronizationPending, error.SynchronizationRequired => {
                     try self.flush();
@@ -489,6 +496,7 @@ fn testReplyRequestType(
 
 const TestSingleRequest = testReplyRequestType(.single, 200);
 const TestMultipleRequest = testReplyRequestType(.multiple, 201);
+const OtherSingleRequest = testReplyRequestType(.single, 202);
 
 fn initTestClient(allocator: Allocator) Client {
     return .{
@@ -538,7 +546,7 @@ test "Client wait decodes and consumes a single reply" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
 
-    const sequence = try client.inbox.registerRequest(.single);
+    const sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
     const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
 
     const bytes = makeClientTestPacket(1, @truncate(sequence), 0x5a);
@@ -557,7 +565,7 @@ test "Client wait reports completion of a no-reply request" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
 
-    const sequence = try client.inbox.registerRequest(.no_reply);
+    const sequence = try client.inbox.registerRequestWithIdentity(.no_reply, @typeName(xproto.MapWindow));
     const following = try client.inbox.registerRequest(.single);
     const cookie = makeCookie(xproto.MapWindow, client.client_id, sequence);
 
@@ -575,7 +583,7 @@ test "Client wait returns multiple replies before done" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
 
-    const sequence = try client.inbox.registerRequest(.multiple);
+    const sequence = try client.inbox.registerRequestWithIdentity(.multiple, @typeName(TestMultipleRequest));
     const following = try client.inbox.registerRequest(.no_reply);
     const cookie = makeCookie(TestMultipleRequest, client.client_id, sequence);
 
@@ -612,7 +620,7 @@ test "Client wait returns decoded X11 errors" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
 
-    const sequence = try client.inbox.registerRequest(.single);
+    const sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
     const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
 
     const bytes = makeClientTestPacket(0, @truncate(sequence), 3);
@@ -630,7 +638,7 @@ test "Client rejects foreign Cookies and repeated discard" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
 
-    const sequence = try client.inbox.registerRequest(.single);
+    const sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
     const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
     const foreign_cookie = makeCookie(TestSingleRequest, 2, sequence);
 
@@ -638,4 +646,25 @@ test "Client rejects foreign Cookies and repeated discard" {
 
     try client.discard(cookie);
     try std.testing.expectError(error.InvalidCookie, client.discard(cookie));
+}
+
+test "Client rejects Cookies retyped to another request type" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
+    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
+    const retyped_cookie = makeCookie(OtherSingleRequest, client.client_id, sequence);
+
+    try std.testing.expectError(error.InvalidCookie, client.wait(retyped_cookie));
+    try std.testing.expectError(error.InvalidCookie, client.discard(retyped_cookie));
+
+    const bytes = makeClientTestPacket(1, @truncate(sequence), 0x6b);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var response = try client.wait(cookie);
+    defer response.deinit();
+    try std.testing.expect(std.meta.activeTag(response.result) == .reply);
+    try std.testing.expectEqual(@as(u8, 0x6b), response.result.reply);
 }

@@ -70,6 +70,8 @@ pub const RequestState = union(enum) {
 
 const Entry = struct {
     kind: RequestKind,
+    /// Opaque identity supplied by the request owner.
+    request_identity: []const u8 = "",
     synchronization: bool = false,
     discarded: bool = false,
     responses: std.ArrayList(Packet) = .empty,
@@ -155,6 +157,16 @@ pub fn needsSync(self: *const Inbox) bool {
 /// `needsSync()` is true. The unread sequence distance is bounded
 /// below 65,536 until the synchronization response establishes a new epoch.
 pub fn registerRequest(self: *Inbox, kind: RequestKind) !u64 {
+    return self.registerRequestWithIdentity(kind, "");
+}
+
+/// Registers an application request with an opaque identity retained for its
+/// lifetime. The Inbox stores the identity but does not interpret it.
+pub fn registerRequestWithIdentity(
+    self: *Inbox,
+    kind: RequestKind,
+    request_identity: []const u8,
+) !u64 {
     const distance = self.requests_sent - self.sequence_anchor;
     if (distance >= maximum_unread_sequence_distance) {
         if (self.synchronization_sequence != null) return error.SynchronizationPending;
@@ -163,7 +175,10 @@ pub fn registerRequest(self: *Inbox, kind: RequestKind) !u64 {
     if (self.needsSync()) return error.SynchronizationRequired;
 
     const sequence = try self.nextSequence();
-    try self.entries.putNoClobber(self.allocator, sequence, .{ .kind = kind });
+    try self.entries.putNoClobber(self.allocator, sequence, .{
+        .kind = kind,
+        .request_identity = request_identity,
+    });
     self.requests_sent = sequence;
     return sequence;
 }
@@ -372,6 +387,18 @@ pub fn status(self: *const Inbox, sequence: u64) !RequestState {
         .single => if (sequence <= self.requests_done) .missing_reply else .pending,
         .multiple => if (sequence <= self.requests_done) .done else .pending,
     };
+}
+
+/// Checks whether a live application request has the supplied opaque identity.
+pub fn matchesRequestIdentity(
+    self: *const Inbox,
+    sequence: u64,
+    request_identity: []const u8,
+) bool {
+    const entry = self.entries.get(sequence) orelse return false;
+    return !entry.discarded and
+        !entry.synchronization and
+        std.mem.eql(u8, entry.request_identity, request_identity);
 }
 
 /// Frees and consumes the first unread response packet.
@@ -890,12 +917,31 @@ test "synchronization X11 errors clear the barrier and advance completion" {
     try std.testing.expectEqual(synchronization + 2, next);
 }
 
+test "only one synchronization barrier may be outstanding" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const first = try inbox.registerSync();
+    try std.testing.expectError(error.SynchronizationPending, inbox.registerSync());
+
+    const application = try inbox.registerRequest(.single);
+    try std.testing.expectEqual(first + 1, application);
+
+    const reply = makeReply(@truncate(first), .little);
+    var reader = Reader.fixed(&reply);
+    try inbox.receive(&reader);
+    try std.testing.expect(inbox.synchronization_sequence == null);
+
+    const second = try inbox.registerSync();
+    try std.testing.expectEqual(application + 1, second);
+}
+
 test "synchronization completes a multiple request after its replies" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
     const request = try inbox.registerRequest(.multiple);
-    const synchronization = try inbox.registerSynchronization();
+    const synchronization = try inbox.registerSync();
 
     const first = makeReply(@truncate(request), .little);
     var first_reader = Reader.fixed(&first);
@@ -911,11 +957,11 @@ test "synchronization completes a multiple request after its replies" {
 
     var state = try inbox.status(request);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
-    try inbox.consumeResponse(request);
+    try inbox.consume(request);
 
     state = try inbox.status(request);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
-    try inbox.consumeResponse(request);
+    try inbox.consume(request);
 
     state = try inbox.status(request);
     try std.testing.expect(std.meta.activeTag(state) == .done);
