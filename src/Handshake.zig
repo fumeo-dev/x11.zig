@@ -730,6 +730,7 @@ test "encodes the setup request with authorization" {
         '-',
         '1',
         0,
+        0,
 
         'a', 'b', 'c', 'd',
     }, writer.buffered());
