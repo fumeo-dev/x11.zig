@@ -12,5 +12,14 @@ pub const GetInputFocus = @import("xproto/requests/GetInputFocus.zig").GetInputF
 pub const GetGeometry = @import("xproto/requests/GetGeometry.zig").GetGeometry;
 pub const MapWindow = @import("xproto/requests/MapWindow.zig").MapWindow;
 
-pub const Expose = @import("xproto/events/Expose.zig");
-pub const KeyPress = @import("xproto/events/KeyPress.zig");
+pub const Expose = @import("xproto/events/Expose.zig").Expose;
+pub const KeyPress = @import("xproto/events/KeyPress.zig").KeyPress;
+
+comptime {
+    if (!@hasDecl(Expose, "decode")) {
+        @compileError("Expose must be exported as an event type");
+    }
+    if (!@hasDecl(KeyPress, "decode")) {
+        @compileError("KeyPress must be exported as an event type");
+    }
+}
