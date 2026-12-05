@@ -139,7 +139,7 @@ pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
     try self.validateBytes(RequestType, bytes);
 
     const cookie_token = try self.newCookieToken();
-    const sequence = try self.registerRequest(RequestType, cookie_token);
+    _ = try self.registerRequest(RequestType, cookie_token);
     self.writeBytes(bytes) catch |err| return err;
 
     return makeCookie(RequestType, self.client_id, cookie_token);
@@ -867,7 +867,6 @@ test "Client wait reports completion of a no-reply request" {
     defer deinitTestClient(&client);
 
     const registration = try registerClientTestRequest(&client, xproto.MapWindow, .no_reply);
-    const sequence = registration.sequence;
     const following = try client.inbox.registerRequest(.single);
     const cookie = registration.cookie;
 
@@ -886,7 +885,6 @@ test "Client wait reports a missing reply after sequence progress" {
     defer deinitTestClient(&client);
 
     const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
-    const sequence = registration.sequence;
     const following = try client.inbox.registerRequest(.no_reply);
     const cookie = registration.cookie;
 
@@ -1021,7 +1019,6 @@ test "Client rejects foreign Cookies and repeated discard" {
     defer deinitTestClient(&client);
 
     const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
-    const sequence = registration.sequence;
     const cookie = registration.cookie;
     const foreign_cookie = makeCookie(TestSingleRequest, 2, registration.token);
 

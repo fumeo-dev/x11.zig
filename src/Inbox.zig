@@ -1017,7 +1017,6 @@ test "synchronization completes a multiple request after its replies" {
     try inbox.finish(request);
 }
 
-
 test "multiple request rejects packets after a terminal X11 error" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
@@ -1054,7 +1053,6 @@ test "multiple request rejects packets after an observed final reply" {
         inbox.receive(&trailing_reader),
     );
 }
-
 
 test "reply length and payload are retained exactly" {
     var inbox = Inbox.init(std.testing.allocator, .little);
