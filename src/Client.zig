@@ -814,6 +814,25 @@ test "Client wait reports completion of a no-reply request" {
     try std.testing.expect(std.meta.activeTag(response.result) == .success);
 }
 
+test "Client wait reports a missing reply after sequence progress" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequestWithIdentity(
+        .single,
+        @typeName(TestSingleRequest),
+    );
+    const following = try client.inbox.registerRequest(.no_reply);
+    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
+
+    const event = makeClientTestPacket(2, @truncate(following), 0);
+    var reader = Io.Reader.fixed(&event);
+    try client.inbox.receive(&reader);
+
+    try std.testing.expectError(error.MissingReply, client.wait(cookie));
+    try std.testing.expectError(error.InvalidCookie, client.wait(cookie));
+}
+
 test "Client wait returns multiple replies before done" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
