@@ -634,6 +634,34 @@ fn writeU16(bytes: []u8, offset: usize, value: u16, byte_order: Endian) void {
     }
 }
 
+test "reserveRequestEntries preflights sequence exhaustion" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    inbox.requests_sent = std.math.maxInt(u64) - 1;
+    try std.testing.expectError(
+        error.SequenceExhausted,
+        inbox.reserveRequestEntries(2),
+    );
+    try std.testing.expectEqual(std.math.maxInt(u64) - 1, inbox.requests_sent);
+    try std.testing.expectEqual(@as(usize, 0), inbox.entries.count());
+}
+
+test "transferred events survive Inbox deinitialization" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+
+    const bytes = makeEvent(2, 0, .little);
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+
+    var event = inbox.popEvent().?;
+    inbox.deinit();
+
+    defer event.deinit();
+    try std.testing.expectEqual(@as(usize, 32), event.bytes.len);
+    try std.testing.expectEqual(@as(u8, 2), event.bytes[0] & 0x7f);
+}
+
 test "single reply is retained until consumed" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
