@@ -530,6 +530,39 @@ const TestFinalMultipleRequest = struct {
     }
 };
 
+const TestOwnedReplyRequest = struct {
+    pub const opcode: u8 = 204;
+    pub const response_kind: protocol.ResponseKind = .single;
+    pub const Reply = struct {
+        bytes: []u8,
+
+        pub fn deinit(self: *@This(), allocator: Allocator) void {
+            allocator.free(self.bytes);
+        }
+    };
+
+    pub fn encode(_: @This(), _: *Writer, _: Endian) !void {}
+
+    pub fn decode(allocator: Allocator, bytes: []const u8, _: Endian) !Reply {
+        if (bytes.len != 32 or bytes[0] != 1) return error.InvalidPacket;
+        const owned = try allocator.alloc(u8, 1);
+        owned[0] = bytes[8];
+        return .{ .bytes = owned };
+    }
+};
+
+const TestMalformedReplyRequest = struct {
+    pub const opcode: u8 = 205;
+    pub const response_kind: protocol.ResponseKind = .single;
+    pub const Reply = u8;
+
+    pub fn encode(_: @This(), _: *Writer, _: Endian) !void {}
+
+    pub fn decode(_: Allocator, _: []const u8, _: Endian) !Reply {
+        return error.InvalidPacket;
+    }
+};
+
 fn initTestClient(allocator: Allocator) Client {
     return .{
         .allocator = allocator,
@@ -678,6 +711,70 @@ test "out-of-order waits preserve replies and interleaved events" {
     var event = client.inbox.popEvent().?;
     defer event.deinit();
     try std.testing.expectEqual(@as(u8, 2), event.bytes[0] & 0x7f);
+}
+
+test "decoder OutOfMemory preserves the packet for retry" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequestWithIdentity(
+        .single,
+        @typeName(TestOwnedReplyRequest),
+    );
+    const cookie = makeCookie(TestOwnedReplyRequest, client.client_id, sequence);
+
+    const bytes = makeClientTestPacket(1, @truncate(sequence), 0x7a);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var failing_allocator = std.testing.FailingAllocator.init(
+        std.testing.allocator,
+        .{ .fail_index = 0 },
+    );
+    client.allocator = failing_allocator.allocator();
+
+    try std.testing.expectError(error.OutOfMemory, client.wait(cookie));
+
+    client.allocator = std.testing.allocator;
+    var response = try client.wait(cookie);
+    defer response.deinit();
+
+    try std.testing.expectEqual(@as(u8, 0x7a), response.result.reply.bytes[0]);
+}
+
+test "malformed typed replies are request-local failures" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const malformed_sequence = try client.inbox.registerRequestWithIdentity(
+        .single,
+        @typeName(TestMalformedReplyRequest),
+    );
+    const valid_sequence = try client.inbox.registerRequestWithIdentity(
+        .single,
+        @typeName(TestSingleRequest),
+    );
+    const malformed_cookie = makeCookie(
+        TestMalformedReplyRequest,
+        client.client_id,
+        malformed_sequence,
+    );
+    const valid_cookie = makeCookie(TestSingleRequest, client.client_id, valid_sequence);
+
+    const malformed_packet = makeClientTestPacket(1, @truncate(malformed_sequence), 0);
+    var malformed_reader = Io.Reader.fixed(&malformed_packet);
+    try client.inbox.receive(&malformed_reader);
+
+    const valid_packet = makeClientTestPacket(1, @truncate(valid_sequence), 0x4c);
+    var valid_reader = Io.Reader.fixed(&valid_packet);
+    try client.inbox.receive(&valid_reader);
+
+    try std.testing.expectError(error.InvalidPacket, client.wait(malformed_cookie));
+    try client.checkReady();
+
+    var response = try client.wait(valid_cookie);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u8, 0x4c), response.result.reply);
 }
 
 test "Client wait decodes and consumes a single reply" {
