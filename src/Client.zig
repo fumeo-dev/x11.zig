@@ -920,6 +920,39 @@ test "Client wait returns decoded X11 errors" {
     try std.testing.expectEqual(@as(u8, 3), response.result.x11_error.code);
 }
 
+test "Client retains its first fatal failure" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    client.failure = error.ConnectionLost;
+
+    try std.testing.expectError(error.ConnectionLost, client.checkReady());
+    try std.testing.expectError(error.ConnectionLost, client.flush());
+    try std.testing.expectError(error.ConnectionLost, client.waitEvent());
+}
+
+test "multiple-response requests terminate on an X11 error" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequestWithIdentity(
+        .multiple,
+        @typeName(TestMultipleRequest),
+    );
+    const cookie = makeCookie(TestMultipleRequest, client.client_id, sequence);
+
+    const bytes = makeClientTestPacket(0, @truncate(sequence), 5);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var response = try client.wait(cookie);
+    defer response.deinit();
+
+    try std.testing.expect(response.result == .x11_error);
+    try std.testing.expectEqual(@as(u8, 5), response.result.x11_error.code);
+    try std.testing.expectError(error.InvalidCookie, client.wait(cookie));
+}
+
 test "Client rejects foreign Cookies and repeated discard" {
     var client = initTestClient(std.testing.allocator);
     defer client.inbox.deinit();
