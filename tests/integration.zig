@@ -13,9 +13,6 @@ pub fn main(init: std.process.Init) !void {
     if (roots.len == 0) return error.NoScreens;
     const root = roots[0].root;
 
-    const map_cookie = try client.send(x11.protocol.xproto.MapWindow{
-        .window = root,
-    });
     const geometry_cookie = try client.send(x11.protocol.xproto.GetGeometry{
         .drawable = root,
     });
@@ -35,8 +32,11 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidRootGeometry;
     }
 
-    // MapWindow is a no-reply request. wait() must use GetInputFocus to
-    // establish completion before returning .success.
+    // Send after earlier replies have been consumed so wait() must queue
+    // GetInputFocus to establish completion of this no-reply request.
+    const map_cookie = try client.send(x11.protocol.xproto.MapWindow{
+        .window = root,
+    });
     var mapped = try client.wait(map_cookie);
     defer mapped.deinit();
     if (mapped.result != .success) return error.MapWindowFailed;

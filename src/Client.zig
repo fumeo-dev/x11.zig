@@ -55,6 +55,10 @@ byte_order: Endian,
 connection: Connection,
 setup: Handshake.Response,
 inbox: Inbox,
+/// Active opaque Cookie token to internal request sequence mappings.
+cookie_tokens: std.array_hash_map.Auto(u64, u64) = .empty,
+/// Reverse mapping used to invalidate a Cookie when its request terminates.
+request_tokens: std.array_hash_map.Auto(u64, u64) = .empty,
 failure: ?anyerror = null,
 closed: bool = false,
 
@@ -110,6 +114,8 @@ pub fn close(self: *Client) void {
     self.closed = true;
 
     self.inbox.deinit();
+    self.cookie_tokens.deinit(self.allocator);
+    self.request_tokens.deinit(self.allocator);
     self.setup.deinit();
     self.connection.close();
 }
@@ -189,10 +195,12 @@ pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
                         self.byte_order,
                     ) catch |err| {
                         try self.inbox.discard(sequence);
+                        self.releaseCookie(sequence);
                         return err;
                     };
 
                     try self.inbox.consume(sequence);
+                    self.releaseCookie(sequence);
                     return .{
                         .allocator = self.allocator,
                         .result = .{ .x11_error = x11_error },
@@ -212,6 +220,7 @@ pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
                         // packet framing has already been consumed safely.
                         if (err == error.OutOfMemory) return err;
                         try self.inbox.discard(sequence);
+                        self.releaseCookie(sequence);
                         return err;
                     };
                     errdefer deinitReply(RequestType.Reply, self.allocator, &reply);
@@ -230,6 +239,9 @@ pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
                     }
 
                     try self.inbox.consume(sequence);
+                    if (comptime RequestType.response_kind == .single) {
+                        self.releaseCookie(sequence);
+                    }
                     return .{
                         .allocator = self.allocator,
                         .result = .{ .reply = reply },
@@ -239,6 +251,7 @@ pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
             .success => {
                 if (comptime RequestType.response_kind == .no_reply) {
                     try self.inbox.finishResult(sequence);
+                    self.releaseCookie(sequence);
                     return .{
                         .allocator = self.allocator,
                         .result = .success,
@@ -249,11 +262,13 @@ pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
             },
             .missing_reply => {
                 try self.inbox.finishResult(sequence);
+                self.releaseCookie(sequence);
                 return error.MissingReply;
             },
             .done => {
                 if (comptime RequestType.response_kind == .multiple) {
                     try self.inbox.finish(sequence);
+                    self.releaseCookie(sequence);
                     return .{
                         .allocator = self.allocator,
                         .result = .done,
@@ -275,6 +290,7 @@ pub fn discard(self: *Client, cookie: anytype) !void {
         if (err == error.InvalidSequence) return error.InvalidCookie;
         return err;
     };
+    self.releaseCookie(sequence);
 }
 
 /// Waits for and transfers the oldest queued raw event to the caller.
@@ -324,7 +340,7 @@ fn newCookieToken(self: *const Client) u64 {
 
     while (true) {
         const token = random.int(u64);
-        if (token != 0 and !self.inbox.containsCookieToken(token)) return token;
+        if (token != 0 and !self.cookie_tokens.contains(token)) return token;
     }
 }
 
@@ -351,8 +367,11 @@ fn cookieSeq(self: *const Client, cookie: anytype) !u64 {
         return error.InvalidCookie;
     }
 
-    return self.inbox.requestSequence(cookie_token, @typeName(RequestType)) orelse
-        error.InvalidCookie;
+    const sequence = self.cookie_tokens.get(cookie_token) orelse return error.InvalidCookie;
+    if (!self.inbox.matchesRequestIdentity(sequence, @typeName(RequestType))) {
+        return error.InvalidCookie;
+    }
+    return sequence;
 }
 
 fn needsWaitSync(
@@ -395,6 +414,9 @@ fn registerRequest(self: *Client, comptime RequestType: type, cookie_token: u64)
         // exhaustion, so a barrier cannot be emitted without room for the send.
         const additional_entries: usize = 1 + @as(usize, @intFromBool(needs_sync));
         try self.inbox.reserveRequestEntries(additional_entries);
+        if (self.cookie_tokens.contains(cookie_token)) return error.CookieTokenCollision;
+        try self.cookie_tokens.ensureUnusedCapacity(self.allocator, 1);
+        try self.request_tokens.ensureUnusedCapacity(self.allocator, 1);
 
         if (needs_sync) try self.queueSync();
 
@@ -404,10 +426,9 @@ fn registerRequest(self: *Client, comptime RequestType: type, cookie_token: u64)
             .multiple => .multiple,
         };
 
-        const sequence = self.inbox.registerRequestWithCookieToken(
+        const sequence = self.inbox.registerRequestWithIdentity(
             inbox_kind,
             @typeName(RequestType),
-            cookie_token,
         ) catch |err| {
             switch (err) {
                 error.SynchronizationPending, error.SynchronizationRequired => {
@@ -420,7 +441,16 @@ fn registerRequest(self: *Client, comptime RequestType: type, cookie_token: u64)
                 else => return err,
             }
         };
+
+        self.cookie_tokens.putAssumeCapacityNoClobber(cookie_token, sequence);
+        self.request_tokens.putAssumeCapacityNoClobber(sequence, cookie_token);
         return sequence;
+    }
+}
+
+fn releaseCookie(self: *Client, sequence: u64) void {
+    if (self.request_tokens.fetchSwapRemove(sequence)) |removed| {
+        _ = self.cookie_tokens.swapRemove(removed.value);
     }
 }
 
@@ -593,13 +623,48 @@ fn initTestClient(allocator: Allocator) Client {
     };
 }
 
+fn deinitTestClient(client: *Client) void {
+    client.inbox.deinit();
+    client.cookie_tokens.deinit(client.allocator);
+    client.request_tokens.deinit(client.allocator);
+}
+
+fn bindTestCookie(
+    client: *Client,
+    comptime RequestType: type,
+    sequence: u64,
+    token: u64,
+) !Cookie(RequestType) {
+    if (token == 0 or client.cookie_tokens.contains(token)) return error.InvalidCookieToken;
+    try client.cookie_tokens.ensureUnusedCapacity(client.allocator, 1);
+    try client.request_tokens.ensureUnusedCapacity(client.allocator, 1);
+    client.cookie_tokens.putAssumeCapacityNoClobber(token, sequence);
+    client.request_tokens.putAssumeCapacityNoClobber(sequence, token);
+    return makeCookie(RequestType, client.client_id, token);
+}
+
+fn registerClientTestRequest(
+    client: *Client,
+    comptime RequestType: type,
+    kind: Inbox.RequestKind,
+) !struct {
+    sequence: u64,
+    token: u64,
+    cookie: Cookie(RequestType),
+} {
+    const sequence = try client.inbox.registerRequestWithIdentity(kind, @typeName(RequestType));
+    const token = sequence ^ 0x6a09_e667_f3bc_c909;
+    const cookie = try bindTestCookie(client, RequestType, sequence, token);
+    return .{ .sequence = sequence, .token = token, .cookie = cookie };
+}
+
 test "request registration reserves sync and application entries before queueing" {
     var failing_allocator = std.testing.FailingAllocator.init(
         std.testing.allocator,
         .{ .fail_index = 0 },
     );
     var client = initTestClient(failing_allocator.allocator());
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
     client.inbox.requests_sent = 0xfffd;
     client.inbox.sequence_anchor = 0;
@@ -615,7 +680,7 @@ test "request registration reserves sync and application entries before queueing
 
 test "outgoing request validation checks framing and negotiated limits" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
     const valid = [_]u8{ 200, 0, 1, 0 };
     try client.validateBytes(TestSingleRequest, &valid);
@@ -658,7 +723,7 @@ test "outgoing request validation checks framing and negotiated limits" {
 
 test "no-reply and multiple waits request synchronization when needed" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
     try std.testing.expect(client.needsWaitSync(xproto.MapWindow));
     try std.testing.expect(!client.needsWaitSync(TestSingleRequest));
@@ -691,18 +756,14 @@ fn makeClientTestPacket(
 
 test "out-of-order waits preserve replies and interleaved events" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const first_sequence = try client.inbox.registerRequestWithIdentity(
-        .single,
-        @typeName(TestSingleRequest),
-    );
-    const second_sequence = try client.inbox.registerRequestWithIdentity(
-        .single,
-        @typeName(TestSingleRequest),
-    );
-    const first_cookie = makeCookie(TestSingleRequest, client.client_id, first_sequence);
-    const second_cookie = makeCookie(TestSingleRequest, client.client_id, second_sequence);
+    const first_registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const second_registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const first_sequence = first_registration.sequence;
+    const second_sequence = second_registration.sequence;
+    const first_cookie = first_registration.cookie;
+    const second_cookie = second_registration.cookie;
 
     const first_packet = makeClientTestPacket(1, @truncate(first_sequence), 0x11);
     var first_reader = Io.Reader.fixed(&first_packet);
@@ -731,13 +792,11 @@ test "out-of-order waits preserve replies and interleaved events" {
 
 test "decoder OutOfMemory preserves the packet for retry" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(
-        .single,
-        @typeName(TestOwnedReplyRequest),
-    );
-    const cookie = makeCookie(TestOwnedReplyRequest, client.client_id, sequence);
+    const registration = try registerClientTestRequest(&client, TestOwnedReplyRequest, .single);
+    const sequence = registration.sequence;
+    const cookie = registration.cookie;
 
     const bytes = makeClientTestPacket(1, @truncate(sequence), 0x7a);
     var reader = Io.Reader.fixed(&bytes);
@@ -760,22 +819,14 @@ test "decoder OutOfMemory preserves the packet for retry" {
 
 test "malformed typed replies are request-local failures" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const malformed_sequence = try client.inbox.registerRequestWithIdentity(
-        .single,
-        @typeName(TestMalformedReplyRequest),
-    );
-    const valid_sequence = try client.inbox.registerRequestWithIdentity(
-        .single,
-        @typeName(TestSingleRequest),
-    );
-    const malformed_cookie = makeCookie(
-        TestMalformedReplyRequest,
-        client.client_id,
-        malformed_sequence,
-    );
-    const valid_cookie = makeCookie(TestSingleRequest, client.client_id, valid_sequence);
+    const malformed_registration = try registerClientTestRequest(&client, TestMalformedReplyRequest, .single);
+    const valid_registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const malformed_sequence = malformed_registration.sequence;
+    const valid_sequence = valid_registration.sequence;
+    const malformed_cookie = malformed_registration.cookie;
+    const valid_cookie = valid_registration.cookie;
 
     const malformed_packet = makeClientTestPacket(1, @truncate(malformed_sequence), 0);
     var malformed_reader = Io.Reader.fixed(&malformed_packet);
@@ -795,10 +846,11 @@ test "malformed typed replies are request-local failures" {
 
 test "Client wait decodes and consumes a single reply" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
-    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
+    const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const sequence = registration.sequence;
+    const cookie = registration.cookie;
 
     const bytes = makeClientTestPacket(1, @truncate(sequence), 0x5a);
     var reader = Io.Reader.fixed(&bytes);
@@ -814,11 +866,12 @@ test "Client wait decodes and consumes a single reply" {
 
 test "Client wait reports completion of a no-reply request" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(.no_reply, @typeName(xproto.MapWindow));
+    const registration = try registerClientTestRequest(&client, xproto.MapWindow, .no_reply);
+    const sequence = registration.sequence;
     const following = try client.inbox.registerRequest(.single);
-    const cookie = makeCookie(xproto.MapWindow, client.client_id, sequence);
+    const cookie = registration.cookie;
 
     const bytes = makeClientTestPacket(2, @truncate(following), 0);
     var reader = Io.Reader.fixed(&bytes);
@@ -832,14 +885,12 @@ test "Client wait reports completion of a no-reply request" {
 
 test "Client wait reports a missing reply after sequence progress" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(
-        .single,
-        @typeName(TestSingleRequest),
-    );
+    const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const sequence = registration.sequence;
     const following = try client.inbox.registerRequest(.no_reply);
-    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
+    const cookie = registration.cookie;
 
     const event = makeClientTestPacket(2, @truncate(following), 0);
     var reader = Io.Reader.fixed(&event);
@@ -851,11 +902,12 @@ test "Client wait reports a missing reply after sequence progress" {
 
 test "Client wait returns multiple replies before done" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(.multiple, @typeName(TestMultipleRequest));
+    const registration = try registerClientTestRequest(&client, TestMultipleRequest, .multiple);
+    const sequence = registration.sequence;
     const following = try client.inbox.registerRequest(.no_reply);
-    const cookie = makeCookie(TestMultipleRequest, client.client_id, sequence);
+    const cookie = registration.cookie;
 
     const first_packet = makeClientTestPacket(1, @truncate(sequence), 0x11);
     var first_reader = Io.Reader.fixed(&first_packet);
@@ -888,13 +940,11 @@ test "Client wait returns multiple replies before done" {
 
 test "Client wait preserves the final multiple reply and then returns done" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(
-        .multiple,
-        @typeName(TestFinalMultipleRequest),
-    );
-    const cookie = makeCookie(TestFinalMultipleRequest, client.client_id, sequence);
+    const registration = try registerClientTestRequest(&client, TestFinalMultipleRequest, .multiple);
+    const sequence = registration.sequence;
+    const cookie = registration.cookie;
 
     const ordinary_packet = makeClientTestPacket(1, @truncate(sequence), 0x31);
     var ordinary_reader = Io.Reader.fixed(&ordinary_packet);
@@ -920,10 +970,11 @@ test "Client wait preserves the final multiple reply and then returns done" {
 
 test "Client wait returns decoded X11 errors" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
-    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
+    const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const sequence = registration.sequence;
+    const cookie = registration.cookie;
 
     const bytes = makeClientTestPacket(0, @truncate(sequence), 3);
     var reader = Io.Reader.fixed(&bytes);
@@ -938,7 +989,7 @@ test "Client wait returns decoded X11 errors" {
 
 test "Client retains its first fatal failure" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
     client.failure = error.ConnectionLost;
 
@@ -949,13 +1000,11 @@ test "Client retains its first fatal failure" {
 
 test "multiple-response requests terminate on an X11 error" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(
-        .multiple,
-        @typeName(TestMultipleRequest),
-    );
-    const cookie = makeCookie(TestMultipleRequest, client.client_id, sequence);
+    const registration = try registerClientTestRequest(&client, TestMultipleRequest, .multiple);
+    const sequence = registration.sequence;
+    const cookie = registration.cookie;
 
     const bytes = makeClientTestPacket(0, @truncate(sequence), 5);
     var reader = Io.Reader.fixed(&bytes);
@@ -971,11 +1020,12 @@ test "multiple-response requests terminate on an X11 error" {
 
 test "Client rejects foreign Cookies and repeated discard" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
-    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
-    const foreign_cookie = makeCookie(TestSingleRequest, 2, sequence);
+    const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const sequence = registration.sequence;
+    const cookie = registration.cookie;
+    const foreign_cookie = makeCookie(TestSingleRequest, 2, registration.token);
 
     try std.testing.expectError(error.InvalidCookie, client.wait(foreign_cookie));
 
@@ -986,11 +1036,12 @@ test "Client rejects foreign Cookies and repeated discard" {
 
 test "Client rejects Cookies retyped to another request type" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
-    const cookie = makeCookie(TestSingleRequest, client.client_id, sequence);
-    const retyped_cookie = makeCookie(OtherSingleRequest, client.client_id, sequence);
+    const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const sequence = registration.sequence;
+    const cookie = registration.cookie;
+    const retyped_cookie = makeCookie(OtherSingleRequest, client.client_id, registration.token);
 
     const LookalikeCookie = enum(u128) {
         _,
@@ -1016,29 +1067,15 @@ test "Client rejects Cookies retyped to another request type" {
 
 test "Client rejects guessed tokens for another active request" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
+    const first_sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
+    const second_sequence = try client.inbox.registerRequestWithIdentity(.single, @typeName(TestSingleRequest));
     const first_token: u64 = 0x5a31_9cde_0011_2233;
     const second_token: u64 = 0xc482_6ef1_7788_9900;
-
-    const first_sequence = try client.inbox.registerRequestWithCookieToken(
-        .single,
-        @typeName(TestSingleRequest),
-        first_token,
-    );
-    const second_sequence = try client.inbox.registerRequestWithCookieToken(
-        .single,
-        @typeName(TestSingleRequest),
-        second_token,
-    );
-
-    const first_cookie = makeCookie(TestSingleRequest, client.client_id, first_token);
-    const second_cookie = makeCookie(TestSingleRequest, client.client_id, second_token);
-    const guessed_cookie = makeCookie(
-        TestSingleRequest,
-        client.client_id,
-        first_token + 1,
-    );
+    const first_cookie = try bindTestCookie(&client, TestSingleRequest, first_sequence, first_token);
+    const second_cookie = try bindTestCookie(&client, TestSingleRequest, second_sequence, second_token);
+    const guessed_cookie = makeCookie(TestSingleRequest, client.client_id, first_token + 1);
 
     try std.testing.expectEqual(@as(u64, 1), first_sequence);
     try std.testing.expectEqual(@as(u64, 2), second_sequence);
@@ -1051,13 +1088,11 @@ test "Client rejects guessed tokens for another active request" {
 
 test "Client rejects already-buffered replies after a final multiple reply" {
     var client = initTestClient(std.testing.allocator);
-    defer client.inbox.deinit();
+    defer deinitTestClient(&client);
 
-    const sequence = try client.inbox.registerRequestWithIdentity(
-        .multiple,
-        @typeName(TestFinalMultipleRequest),
-    );
-    const cookie = makeCookie(TestFinalMultipleRequest, client.client_id, sequence);
+    const registration = try registerClientTestRequest(&client, TestFinalMultipleRequest, .multiple);
+    const sequence = registration.sequence;
+    const cookie = registration.cookie;
 
     const final_packet = makeClientTestPacket(1, @truncate(sequence), 0xff);
     var final_reader = Io.Reader.fixed(&final_packet);
