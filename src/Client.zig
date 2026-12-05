@@ -539,10 +539,30 @@ test "typed Client API specializes no-reply, single, and multiple Cookies" {
     _ = @TypeOf(client.discard(multiple_cookie));
 }
 
+fn decodeTestReply(_: Allocator, bytes: []const u8, _: Endian) !u8 {
+    if (bytes.len != 32 or bytes[0] != 1) return error.InvalidPacket;
+    return bytes[8];
+}
+
 fn testReplyRequestType(
     comptime kind: protocol.ResponseKind,
     comptime request_opcode: u8,
 ) type {
+    // Only multiple-response requests may declare isFinalReply.
+    if (kind == .multiple) return struct {
+        pub const opcode: u8 = request_opcode;
+        pub const response_kind: protocol.ResponseKind = kind;
+        pub const Reply = u8;
+
+        pub fn encode(_: @This(), _: *Writer, _: Endian) !void {}
+
+        pub const decode = decodeTestReply;
+
+        pub fn isFinalReply(_: Reply) bool {
+            return false;
+        }
+    };
+
     return struct {
         pub const opcode: u8 = request_opcode;
         pub const response_kind: protocol.ResponseKind = kind;
@@ -550,14 +570,7 @@ fn testReplyRequestType(
 
         pub fn encode(_: @This(), _: *Writer, _: Endian) !void {}
 
-        pub fn decode(_: Allocator, bytes: []const u8, _: Endian) !Reply {
-            if (bytes.len != 32 or bytes[0] != 1) return error.InvalidPacket;
-            return bytes[8];
-        }
-
-        pub fn isFinalReply(_: Reply) bool {
-            return false;
-        }
+        pub const decode = decodeTestReply;
     };
 }
 
