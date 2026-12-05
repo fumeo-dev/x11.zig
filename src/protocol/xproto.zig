@@ -24,3 +24,7 @@ comptime {
         @compileError("KeyPress must be exported as an event type");
     }
 }
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

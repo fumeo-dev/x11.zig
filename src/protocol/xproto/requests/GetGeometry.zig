@@ -99,7 +99,7 @@ test "decodes GetGeometry reply" {
         0x80, 0x02, 0xe0, 0x01,
         2,    0,    0,    0,
         0,    0,    0,    0,
-        0,    0,
+        0,    0,    0,    0,
     };
 
     const reply = try GetGeometry.decode(std.testing.allocator, &bytes, .little);
