@@ -796,6 +796,10 @@ test "out-of-order waits preserve replies and interleaved events" {
 
 test "transferred events survive Client-owned state cleanup" {
     var client = initTestClient(std.testing.allocator);
+    var client_state_owned = true;
+    defer {
+        if (client_state_owned) deinitTestClient(&client);
+    }
 
     const sequence = try client.inbox.registerRequest(.no_reply);
     const bytes = makeClientTestPacket(2, @truncate(sequence), 0);
@@ -804,6 +808,7 @@ test "transferred events survive Client-owned state cleanup" {
 
     var event = client.inbox.popEvent() orelse return error.MissingEvent;
     deinitTestClient(&client);
+    client_state_owned = false;
 
     defer event.deinit();
     try std.testing.expectEqual(@as(usize, 32), event.bytes.len);
@@ -812,6 +817,10 @@ test "transferred events survive Client-owned state cleanup" {
 
 test "owned responses survive Client-owned state cleanup" {
     var client = initTestClient(std.testing.allocator);
+    var client_state_owned = true;
+    defer {
+        if (client_state_owned) deinitTestClient(&client);
+    }
 
     const registration = try registerClientTestRequest(&client, TestOwnedReplyRequest, .single);
     const bytes = makeClientTestPacket(1, @truncate(registration.sequence), 0x7a);
@@ -820,6 +829,7 @@ test "owned responses survive Client-owned state cleanup" {
 
     var response = try client.wait(registration.cookie);
     deinitTestClient(&client);
+    client_state_owned = false;
 
     defer response.deinit();
     try std.testing.expectEqual(@as(u8, 0x7a), response.result.reply.bytes[0]);
