@@ -156,6 +156,9 @@ pub fn needsSync(self: *const Inbox) bool {
 /// Call this before writing any corresponding request bytes. Once the capacity
 /// is reserved, registering up to `additional` entries cannot fail with OOM.
 pub fn reserveRequestEntries(self: *Inbox, additional: usize) !void {
+    if (additional > std.math.maxInt(u64) - self.requests_sent) {
+        return error.SequenceExhausted;
+    }
     try self.entries.ensureUnusedCapacity(self.allocator, additional);
 }
 
