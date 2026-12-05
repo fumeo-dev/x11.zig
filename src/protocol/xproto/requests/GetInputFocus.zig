@@ -79,7 +79,7 @@ test "decodes GetInputFocus reply" {
         0,    0,    0,    0,
         0,    0,    0,    0,
         0,    0,    0,    0,
-        0,    0,
+        0,    0,    0,    0,
     };
 
     const reply = try GetInputFocus.decode(std.testing.allocator, &bytes, .little);
