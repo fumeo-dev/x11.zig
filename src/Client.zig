@@ -113,11 +113,19 @@ pub fn close(self: *Client) void {
     if (self.closed) return;
     self.closed = true;
 
+    self.deinitOwnedState();
+    self.connection.close();
+}
+
+/// Releases Client-owned state without closing the transport.
+///
+/// Kept separate so ownership tests can verify that transferred Events and
+/// Responses no longer depend on the Inbox, Cookie registries, or setup data.
+fn deinitOwnedState(self: *Client) void {
     self.inbox.deinit();
     self.cookie_tokens.deinit(self.allocator);
     self.request_tokens.deinit(self.allocator);
     self.setup.deinit();
-    self.connection.close();
 }
 
 /// Encodes and queues a request, returning its typed Cookie.
@@ -622,9 +630,7 @@ fn initTestClient(allocator: Allocator) Client {
 }
 
 fn deinitTestClient(client: *Client) void {
-    client.inbox.deinit();
-    client.cookie_tokens.deinit(client.allocator);
-    client.request_tokens.deinit(client.allocator);
+    client.deinitOwnedState();
 }
 
 fn bindTestCookie(
