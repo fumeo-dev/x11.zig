@@ -138,7 +138,7 @@ pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
     const bytes = encoded.written();
     try self.validateBytes(RequestType, bytes);
 
-    const cookie_token = self.newCookieToken();
+    const cookie_token = try self.newCookieToken();
     const sequence = try self.registerRequest(RequestType, cookie_token);
     self.writeBytes(bytes) catch |err| return err;
 
@@ -334,12 +334,10 @@ fn makeCookie(
     return @fromBackingInt(@intCast(value));
 }
 
-fn newCookieToken(self: *const Client) u64 {
-    var source: std.Random.IoSource = .{ .io = self.connection.io };
-    const random = source.interface();
-
+fn newCookieToken(self: *const Client) !u64 {
     while (true) {
-        const token = random.int(u64);
+        var token: u64 = undefined;
+        try self.connection.io.randomSecure(std.mem.asBytes(&token));
         if (token != 0 and !self.cookie_tokens.contains(token)) return token;
     }
 }

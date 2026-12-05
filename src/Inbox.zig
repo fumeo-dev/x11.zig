@@ -74,6 +74,8 @@ const Entry = struct {
     request_identity: []const u8 = "",
     synchronization: bool = false,
     discarded: bool = false,
+    final_reply_received: bool = false,
+    terminal_error_received: bool = false,
     responses: std.ArrayList(Packet) = .empty,
     response_head: usize = 0,
 
@@ -271,6 +273,8 @@ pub fn receive(self: *Inbox, reader: *Reader) !void {
         return;
     }
 
+    if (entry.final_reply_received) return error.PacketAfterFinalReply;
+    if (entry.terminal_error_received) return error.PacketAfterTerminalError;
     if (full_sequence <= self.requests_done) return error.PacketAfterCompletion;
     if (entry.kind == .no_reply and is_reply) return error.UnexpectedReply;
     if (entry.kind == .single and entry.hasResponses()) return error.DuplicateReply;
@@ -279,6 +283,7 @@ pub fn receive(self: *Inbox, reader: *Reader) !void {
     errdefer packet.deinit();
     try entry.responses.append(self.allocator, packet);
 
+    if (is_error) entry.terminal_error_received = true;
     if (is_error or entry.kind == .single) {
         self.advanceDone(full_sequence);
     }
@@ -455,6 +460,7 @@ pub fn markFinal(self: *Inbox, sequence: u64) !void {
         return error.RepliesAfterFinalReply;
     }
 
+    entry.final_reply_received = true;
     self.advanceDone(sequence);
 }
 
@@ -1010,6 +1016,45 @@ test "synchronization completes a multiple request after its replies" {
     try std.testing.expect(std.meta.activeTag(state) == .done);
     try inbox.finish(request);
 }
+
+
+test "multiple request rejects packets after a terminal X11 error" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.multiple);
+    const error_bytes = makeError(@truncate(sequence), .little);
+    var error_reader = Reader.fixed(&error_bytes);
+    try inbox.receive(&error_reader);
+
+    const trailing_reply = makeReply(@truncate(sequence), .little);
+    var reply_reader = Reader.fixed(&trailing_reply);
+    try std.testing.expectError(
+        error.PacketAfterTerminalError,
+        inbox.receive(&reply_reader),
+    );
+}
+
+test "multiple request rejects packets after an observed final reply" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.multiple);
+    const final_reply = makeReply(@truncate(sequence), .little);
+    var final_reader = Reader.fixed(&final_reply);
+    try inbox.receive(&final_reader);
+
+    try inbox.markFinal(sequence);
+    try inbox.consume(sequence);
+
+    const trailing_reply = makeReply(@truncate(sequence), .little);
+    var trailing_reader = Reader.fixed(&trailing_reply);
+    try std.testing.expectError(
+        error.PacketAfterFinalReply,
+        inbox.receive(&trailing_reader),
+    );
+}
+
 
 test "reply length and payload are retained exactly" {
     var inbox = Inbox.init(std.testing.allocator, .little);

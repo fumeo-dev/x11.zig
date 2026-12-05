@@ -67,7 +67,7 @@ jobs:
 
       - name: Run Client against Xvfb
         run: |
-          Xvfb :99 -screen 0 1024x768x24 -nolisten tcp &
+          Xvfb :99 -screen 0 1024x768x24 -nolisten tcp -ac &
           server_pid=$!
           trap 'kill "$server_pid" 2>/dev/null || true' EXIT
 
