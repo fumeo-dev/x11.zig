@@ -251,7 +251,7 @@ test "decodes a shared X11 error packet" {
         0,    0,    0,    0,
         0,    0,    0,    0,
         0,    0,    0,    0,
-        0,    0,    0,
+        0,    0,    0,    0,
     };
 
     const decoded = try X11Error.decode(&bytes, .big);
