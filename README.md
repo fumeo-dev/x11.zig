@@ -56,6 +56,24 @@ authorization protocol name and its data. `Client.waitEvent()` returns owned
 raw event packets; decode them with the corresponding `protocol.xproto` event
 type.
 
+## Ownership and threading
+
+An initialized `Client` owns its connection, setup response, and internal
+Inbox. A `Client` is single-threaded and must not be copied while it is open.
+`close()` is idempotent and does not flush queued output.
+
+`Client.send()` queues a request without explicitly flushing it. Call
+`Client.flush()` when you need to send buffered requests before waiting.
+Cookies are lightweight and copyable, but all copies share the same request
+lifecycle. A Cookie becomes invalid after its terminal result or after it is
+discarded; `Client.discard()` does not cancel the request on the X server.
+
+Responses and events own their decoded or raw data and must be deinitialized
+with `deinit()`. They may outlive the `Client`, provided the allocator used to
+create them remains alive. `Client.waitEvent()` returns an owned raw event
+packet; decode its bytes with the matching `protocol.xproto` event type and
+its recorded byte order, then deinitialize the event when finished.
+
 ## License
 
 x11.zig is licensed under the MIT License. See [LICENSE.txt](LICENSE.txt) for details.
