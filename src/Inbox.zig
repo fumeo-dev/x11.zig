@@ -151,6 +151,14 @@ pub fn needsSync(self: *const Inbox) bool {
     return self.requests_sent - self.sequence_anchor >= synchronization_threshold;
 }
 
+/// Reserves map capacity for upcoming application and synchronization entries.
+///
+/// Call this before writing any corresponding request bytes. Once the capacity
+/// is reserved, registering up to `additional` entries cannot fail with OOM.
+pub fn reserveRequestEntries(self: *Inbox, additional: usize) !void {
+    try self.entries.ensureUnusedCapacity(self.allocator, additional);
+}
+
 /// Assigns and registers the next application request sequence.
 ///
 /// The caller must first register a synchronization request when
