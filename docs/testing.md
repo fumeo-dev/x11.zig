@@ -1,0 +1,118 @@
+# Testing
+
+This document distinguishes test discovery, behavioral coverage, integration
+checks, and code coverage. A passing test count is not a coverage percentage.
+
+## Commands
+
+Run from the repository root with the Zig version required by
+`build.zig.zon` and CI:
+
+```sh
+zig fmt --check .
+zig build test --summary all
+zig build examples
+```
+
+The integration target requires an X server on display `:99`, at
+`/tmp/.X11-unix/X99`:
+
+```sh
+zig build integration
+```
+
+CI starts Xvfb on that display before running the integration target. Use
+`zig fmt .` to apply formatting locally; `zig fmt --check .` verifies formatting
+without changing files.
+
+## Test layers
+
+### Unit tests
+
+Tests are kept beside the implementation they exercise. They should be
+independent of a running X server and should cover protocol data and internal
+state transitions deterministically.
+
+The unit-test build root must reference declarations in imported modules so
+Zig discovers their tests. This was previously missing: `zig build test`
+could build an executable that ran zero tests. PR #44 added declaration
+references and fixed fixtures/helpers exposed when the suite was enabled. The
+merged PR reported 74/74 passing tests. Re-run the command above on the current
+revision; do not treat a historical count as a guarantee for later changes.
+
+The core unit suite exercises:
+
+- `Client`: typed Cookies, request validation, waits, errors, ownership, and
+  client-side lifecycle transitions.
+- `Inbox`: packet framing, sequence reconstruction, synchronization, reply
+  routing, events, and discarded-request retirement.
+- `Handshake`: setup request encoding and setup response parsing.
+- `protocol`: shared responses, request-contract checks, and X11 error decoding.
+- Core request/event declarations: byte encoding and typed decoding.
+
+`Connection` and `Display` have comparatively little or no module-local unit
+test coverage. That is a gap to address with deterministic I/O fixtures where
+practical, rather than assuming the integration scenario covers all of their
+failure paths.
+
+### X11 integration test
+
+`tests/integration.zig` is an executable scenario, not a Zig `test` block. It
+connects to Xvfb and exercises:
+
+- X11 connection setup through `Client.open()`.
+- `GetGeometry` and `GetInputFocus`, including waiting in reverse request order.
+- Window creation and mapping.
+- Receipt and decoding of a live `Expose` event.
+- Completion of a no-reply `MapWindow` request using the synchronization
+  barrier.
+
+It complements unit tests; it does not replace deterministic tests for
+malformed packets, allocation failures, byte-order handling, or all state
+transitions.
+
+## What is not measured
+
+The repository does not currently produce a line-, function-, or branch-
+coverage report. Test discovery counts only establish that test blocks were
+found and executed. They do not establish how many statements, branches, or
+protocol fields were exercised.
+
+Do not publish a coverage percentage until an instrumented test binary has
+been run and its profiling data has been processed by a compatible coverage
+toolchain. Record the exact Zig version, compiler flags, test command, profile
+collection command, and report command so the result is reproducible.
+
+## Known gaps to consider
+
+These are review observations, not a requirement to add a test mechanically
+for every declaration:
+
+- `Connection` needs deterministic tests for stream setup, buffer ownership,
+  and cleanup failures where the current `std.Io` interfaces permit them.
+- `Display` is a small endpoint value; test it when parsing or validation
+  behavior is added rather than adding tests for trivial field storage.
+- The live integration scenario primarily covers a local Unix socket. It does
+  not cover TCP connections or an authenticated server using Xauthority.
+- Add big-endian fixtures for every byte-order-sensitive request/reply/event
+  encoder or decoder.
+- Add malformed and truncated packet tests, especially for server-controlled
+  length fields and arithmetic boundaries.
+- Ownership tests should cover transferred values that outlive their Client
+  and allocation-failure cleanup.
+- There is no checked-in fuzz target or repeatable fuzzing workflow yet.
+
+## Test design rules
+
+1. Test externally observable behavior and important invariants, not private
+   implementation details solely for line coverage.
+2. Keep packet fixtures exact in size; annotate non-obvious wire fields.
+3. Exercise both byte orders wherever the wire format depends on byte order.
+4. Test malformed/truncated input, length arithmetic, and allocation failure
+   paths where relevant.
+5. Test ownership transfer and cleanup, including values that outlive the
+   Client or Inbox that created them.
+6. Use a live X server only for behavior that cannot be tested reliably with
+   deterministic reader/writer fixtures.
+7. For a regression, add the smallest test that would have failed before the
+   fix.

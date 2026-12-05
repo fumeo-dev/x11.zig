@@ -74,6 +74,14 @@ create them remains alive. `Client.waitEvent()` returns an owned raw event
 packet; decode its bytes with the matching `protocol.xproto` event type and
 its recorded byte order, then deinitialize the event when finished.
 
+## Documentation
+
+- [Architecture](docs/architecture.md): module responsibilities, request
+  lifecycle, sequence tracking, and ownership invariants.
+- [Testing](docs/testing.md): test discovery, unit and integration checks,
+  known gaps, and validation practices.
+- [Contributing](CONTRIBUTING.md): project principles and contribution workflow.
+
 ## License
 
 x11.zig is licensed under the MIT License. See [LICENSE.txt](LICENSE.txt) for details.
