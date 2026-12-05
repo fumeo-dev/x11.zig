@@ -37,6 +37,19 @@ pub fn build(b: *std.Build) void {
 
     const examples_step = b.step("examples", "Build examples");
 
+    const integration = b.addExecutable(.{
+        .name = "integration",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/integration.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    integration.root_module.addImport("x11", x11);
+    const run_integration = b.addRunArtifact(integration);
+    const integration_step = b.step("integration", "Run X11 server integration checks");
+    integration_step.dependOn(&run_integration.step);
+
     for (examples) |example| {
         const executable = addExample(b, x11, target, optimize, example);
 

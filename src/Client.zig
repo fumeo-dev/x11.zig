@@ -24,7 +24,7 @@ var next_client_id: std.atomic.Value(u64) = .init(1);
 /// A request-specific, copyable handle to one request sent by a Client.
 ///
 /// The upper 64 bits identify the originating Client and the lower 64 bits
-/// contain the monotonically increasing request sequence number.
+/// contain an opaque, unpredictable per-request token.
 pub fn Cookie(comptime RequestType: type) type {
     protocol.validateRequest(RequestType);
 
@@ -132,10 +132,11 @@ pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
     const bytes = encoded.written();
     try self.validateBytes(RequestType, bytes);
 
-    const sequence = try self.registerRequest(RequestType);
+    const cookie_token = self.newCookieToken();
+    const sequence = try self.registerRequest(RequestType, cookie_token);
     self.writeBytes(bytes) catch |err| return err;
 
-    return makeCookie(RequestType, self.client_id, sequence);
+    return makeCookie(RequestType, self.client_id, cookie_token);
 }
 
 /// Flushes all queued requests to the X server.
@@ -218,7 +219,12 @@ pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
                     if (comptime RequestType.response_kind == .multiple) {
                         if (comptime @hasDecl(RequestType, "isFinalReply")) {
                             if (RequestType.isFinalReply(reply)) {
-                                try self.inbox.markFinal(sequence);
+                                self.inbox.markFinal(sequence) catch |err| {
+                                    if (err == error.RepliesAfterFinalReply) {
+                                        self.failure = err;
+                                    }
+                                    return err;
+                                };
                             }
                         }
                     }
@@ -306,10 +312,20 @@ fn newClientId() !u64 {
 fn makeCookie(
     comptime RequestType: type,
     client_id: u64,
-    sequence: u64,
+    cookie_token: u64,
 ) Cookie(RequestType) {
-    const value = (@as(u128, client_id) << 64) | sequence;
+    const value = (@as(u128, client_id) << 64) | cookie_token;
     return @fromBackingInt(@intCast(value));
+}
+
+fn newCookieToken(self: *const Client) u64 {
+    var source: std.Random.IoSource = .{ .io = self.connection.io };
+    const random = source.interface();
+
+    while (true) {
+        const token = random.int(u64);
+        if (token != 0 and !self.inbox.containsCookieToken(token)) return token;
+    }
 }
 
 fn responseOf(comptime CookieType: type) type {
@@ -329,15 +345,14 @@ fn cookieSeq(self: *const Client, cookie: anytype) !u64 {
 
     const value: u128 = @backingInt(cookie);
     const client_id: u64 = @truncate(value >> 64);
-    const sequence: u64 = @truncate(value);
+    const cookie_token: u64 = @truncate(value);
 
-    if (client_id != self.client_id or sequence == 0) {
+    if (client_id != self.client_id or cookie_token == 0) {
         return error.InvalidCookie;
     }
-    if (!self.inbox.matchesRequestIdentity(sequence, @typeName(RequestType))) {
-        return error.InvalidCookie;
-    }
-    return sequence;
+
+    return self.inbox.requestSequence(cookie_token, @typeName(RequestType)) orelse
+        error.InvalidCookie;
 }
 
 fn needsWaitSync(
@@ -371,7 +386,7 @@ fn validateBytes(
     }
 }
 
-fn registerRequest(self: *Client, comptime RequestType: type) !u64 {
+fn registerRequest(self: *Client, comptime RequestType: type, cookie_token: u64) !u64 {
     while (true) {
         const needs_sync = self.inbox.needsSync();
 
@@ -389,9 +404,10 @@ fn registerRequest(self: *Client, comptime RequestType: type) !u64 {
             .multiple => .multiple,
         };
 
-        const sequence = self.inbox.registerRequestWithIdentity(
+        const sequence = self.inbox.registerRequestWithCookieToken(
             inbox_kind,
             @typeName(RequestType),
+            cookie_token,
         ) catch |err| {
             switch (err) {
                 error.SynchronizationPending, error.SynchronizationRequired => {
@@ -590,7 +606,7 @@ test "request registration reserves sync and application entries before queueing
 
     try std.testing.expectError(
         error.OutOfMemory,
-        client.registerRequest(TestSingleRequest),
+        client.registerRequest(TestSingleRequest, 0xabc0_0001),
     );
     try std.testing.expectEqual(@as(u64, 0xfffd), client.inbox.requests_sent);
     try std.testing.expect(client.inbox.synchronization_sequence == null);
@@ -996,4 +1012,61 @@ test "Client rejects Cookies retyped to another request type" {
     defer response.deinit();
     try std.testing.expect(std.meta.activeTag(response.result) == .reply);
     try std.testing.expectEqual(@as(u8, 0x6b), response.result.reply);
+}
+
+test "Client rejects guessed tokens for another active request" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const first_token: u64 = 0x5a31_9cde_0011_2233;
+    const second_token: u64 = 0xc482_6ef1_7788_9900;
+
+    const first_sequence = try client.inbox.registerRequestWithCookieToken(
+        .single,
+        @typeName(TestSingleRequest),
+        first_token,
+    );
+    const second_sequence = try client.inbox.registerRequestWithCookieToken(
+        .single,
+        @typeName(TestSingleRequest),
+        second_token,
+    );
+
+    const first_cookie = makeCookie(TestSingleRequest, client.client_id, first_token);
+    const second_cookie = makeCookie(TestSingleRequest, client.client_id, second_token);
+    const guessed_cookie = makeCookie(
+        TestSingleRequest,
+        client.client_id,
+        first_token + 1,
+    );
+
+    try std.testing.expectEqual(@as(u64, 1), first_sequence);
+    try std.testing.expectEqual(@as(u64, 2), second_sequence);
+    try std.testing.expectError(error.InvalidCookie, client.wait(guessed_cookie));
+    try std.testing.expectError(error.InvalidCookie, client.discard(guessed_cookie));
+
+    try client.discard(first_cookie);
+    try client.discard(second_cookie);
+}
+
+test "Client rejects already-buffered replies after a final multiple reply" {
+    var client = initTestClient(std.testing.allocator);
+    defer client.inbox.deinit();
+
+    const sequence = try client.inbox.registerRequestWithIdentity(
+        .multiple,
+        @typeName(TestFinalMultipleRequest),
+    );
+    const cookie = makeCookie(TestFinalMultipleRequest, client.client_id, sequence);
+
+    const final_packet = makeClientTestPacket(1, @truncate(sequence), 0xff);
+    var final_reader = Io.Reader.fixed(&final_packet);
+    try client.inbox.receive(&final_reader);
+
+    const trailing_packet = makeClientTestPacket(1, @truncate(sequence), 0x7f);
+    var trailing_reader = Io.Reader.fixed(&trailing_packet);
+    try client.inbox.receive(&trailing_reader);
+
+    try std.testing.expectError(error.RepliesAfterFinalReply, client.wait(cookie));
+    try std.testing.expectError(error.RepliesAfterFinalReply, client.checkReady());
 }

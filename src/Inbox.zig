@@ -72,6 +72,8 @@ const Entry = struct {
     kind: RequestKind,
     /// Opaque identity supplied by the request owner.
     request_identity: []const u8 = "",
+    /// Random Cookie token mapped to this internal request sequence.
+    cookie_token: ?u64 = null,
     synchronization: bool = false,
     discarded: bool = false,
     responses: std.ArrayList(Packet) = .empty,
@@ -104,6 +106,9 @@ requests_done: u64 = 0,
 
 entries: std.array_hash_map.Auto(u64, Entry) = .empty,
 
+/// Active Cookie token to internal request sequence mappings.
+cookie_tokens: std.array_hash_map.Auto(u64, u64) = .empty,
+
 /// Min-heap of discarded request sequences. The request map remains the
 /// authoritative store; this heap only makes tombstone retirement efficient.
 discarded_sequences: std.ArrayList(u64) = .empty,
@@ -135,6 +140,7 @@ pub fn deinit(self: *Inbox) void {
         item.value_ptr.deinit(self.allocator);
     }
     self.entries.deinit(self.allocator);
+    self.cookie_tokens.deinit(self.allocator);
 
     for (self.events.items[self.event_head..]) |*event| {
         event.deinit();
@@ -160,6 +166,7 @@ pub fn reserveRequestEntries(self: *Inbox, additional: usize) !void {
         return error.SequenceExhausted;
     }
     try self.entries.ensureUnusedCapacity(self.allocator, additional);
+    try self.cookie_tokens.ensureUnusedCapacity(self.allocator, additional);
 }
 
 /// Assigns and registers the next application request sequence.
@@ -178,6 +185,25 @@ pub fn registerRequestWithIdentity(
     kind: RequestKind,
     request_identity: []const u8,
 ) !u64 {
+    // Deterministic helper used by Inbox/Client tests. Production Client
+    // requests use independently generated random tokens.
+    const token = try self.nextSequence();
+    return self.registerRequestWithCookieToken(kind, request_identity, token);
+}
+
+/// Registers an application request with an opaque Cookie token.
+///
+/// The token is not the request sequence and is never interpreted as one.
+/// Capacity is reserved before either mapping is inserted.
+pub fn registerRequestWithCookieToken(
+    self: *Inbox,
+    kind: RequestKind,
+    request_identity: []const u8,
+    cookie_token: u64,
+) !u64 {
+    if (cookie_token == 0) return error.InvalidCookieToken;
+    if (self.cookie_tokens.contains(cookie_token)) return error.CookieTokenCollision;
+
     const distance = self.requests_sent - self.sequence_anchor;
     if (distance >= maximum_unread_sequence_distance) {
         if (self.synchronization_sequence != null) return error.SynchronizationPending;
@@ -185,10 +211,17 @@ pub fn registerRequestWithIdentity(
     }
     if (self.needsSync()) return error.SynchronizationRequired;
 
+    try self.entries.ensureUnusedCapacity(self.allocator, 1);
+    try self.cookie_tokens.ensureUnusedCapacity(self.allocator, 1);
+
     const sequence = try self.nextSequence();
+    try self.cookie_tokens.putNoClobber(self.allocator, cookie_token, sequence);
+    errdefer _ = self.cookie_tokens.swapRemove(cookie_token);
+
     try self.entries.putNoClobber(self.allocator, sequence, .{
         .kind = kind,
         .request_identity = request_identity,
+        .cookie_token = cookie_token,
     });
     self.requests_sent = sequence;
     return sequence;
@@ -400,16 +433,23 @@ pub fn status(self: *const Inbox, sequence: u64) !RequestState {
     };
 }
 
-/// Checks whether a live application request has the supplied opaque identity.
-pub fn matchesRequestIdentity(
+/// Returns the live request sequence associated with a Cookie token and type.
+pub fn requestSequence(
     self: *const Inbox,
-    sequence: u64,
+    cookie_token: u64,
     request_identity: []const u8,
-) bool {
-    const entry = self.entries.get(sequence) orelse return false;
-    return !entry.discarded and
-        !entry.synchronization and
-        std.mem.eql(u8, entry.request_identity, request_identity);
+) ?u64 {
+    const sequence = self.cookie_tokens.get(cookie_token) orelse return null;
+    const entry = self.entries.get(sequence) orelse return null;
+    if (entry.discarded or entry.synchronization) return null;
+    if (entry.cookie_token == null or entry.cookie_token.? != cookie_token) return null;
+    if (!std.mem.eql(u8, entry.request_identity, request_identity)) return null;
+    return sequence;
+}
+
+/// Returns whether a Cookie token is currently assigned to a live request.
+pub fn containsCookieToken(self: *const Inbox, cookie_token: u64) bool {
+    return self.cookie_tokens.contains(cookie_token);
 }
 
 /// Frees and consumes the first unread response packet.
@@ -449,6 +489,9 @@ pub fn markFinal(self: *Inbox, sequence: u64) !void {
     if (!entry.hasResponses()) return error.NoResponseAvailable;
     if (entry.responses.items[entry.response_head].kind != .reply) {
         return error.InvalidPacket;
+    }
+    if (entry.response_head + 1 < entry.responses.items.len) {
+        return error.RepliesAfterFinalReply;
     }
 
     self.advanceDone(sequence);
@@ -490,6 +533,11 @@ pub fn discard(self: *Inbox, sequence: u64) !void {
     }
 
     try self.discarded_sequences.ensureUnusedCapacity(self.allocator, 1);
+
+    if (entry.cookie_token) |token| {
+        _ = self.cookie_tokens.swapRemove(token);
+        entry.cookie_token = null;
+    }
 
     for (entry.responses.items[entry.response_head..]) |*packet| {
         packet.deinit();
@@ -589,6 +637,9 @@ fn popDiscarded(self: *Inbox) u64 {
 fn removeEntry(self: *Inbox, sequence: u64) void {
     if (self.entries.fetchSwapRemove(sequence)) |removed| {
         var entry = removed.value;
+        if (entry.cookie_token) |token| {
+            _ = self.cookie_tokens.swapRemove(token);
+        }
         entry.deinit(self.allocator);
     }
     if (self.synchronization_sequence == sequence) {
@@ -646,6 +697,43 @@ test "reserveRequestEntries preflights sequence exhaustion" {
     try std.testing.expectEqual(std.math.maxInt(u64) - 1, inbox.requests_sent);
     try std.testing.expectEqual(@as(usize, 0), inbox.entries.count());
 }
+
+
+test "opaque Cookie tokens map only to their registered request" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const token: u64 = 0x89ab_cdef_0123_4567;
+    const sequence = try inbox.registerRequestWithCookieToken(
+        .single,
+        "TestRequest",
+        token,
+    );
+
+    try std.testing.expectEqual(sequence, inbox.requestSequence(token, "TestRequest").?);
+    try std.testing.expect(inbox.requestSequence(token, "OtherRequest") == null);
+    try std.testing.expect(inbox.requestSequence(token + 1, "TestRequest") == null);
+
+    try inbox.discard(sequence);
+    try std.testing.expect(inbox.requestSequence(token, "TestRequest") == null);
+    try std.testing.expect(!inbox.containsCookieToken(token));
+}
+
+test "Cookie token collisions are rejected without changing request state" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const token: u64 = 0x1020_3040_5060_7080;
+    _ = try inbox.registerRequestWithCookieToken(.single, "A", token);
+
+    const requests_sent = inbox.requests_sent;
+    try std.testing.expectError(
+        error.CookieTokenCollision,
+        inbox.registerRequestWithCookieToken(.single, "B", token),
+    );
+    try std.testing.expectEqual(requests_sent, inbox.requests_sent);
+}
+
 
 test "transferred events survive Inbox deinitialization" {
     var inbox = Inbox.init(std.testing.allocator, .little);
