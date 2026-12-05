@@ -242,6 +242,10 @@ test "response deinitializes allocator-owned reply values" {
     response.deinit();
 }
 
+test {
+    std.testing.refAllDecls(@This());
+}
+
 test "decodes a shared X11 error packet" {
     const bytes = [_]u8{
         0,    3,    0x12, 0x34,
