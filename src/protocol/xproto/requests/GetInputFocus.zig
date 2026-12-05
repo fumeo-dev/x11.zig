@@ -39,7 +39,7 @@ pub const GetInputFocus = struct {
         var reader: Reader = .fixed(bytes);
 
         if (try reader.takeByte() != 1) return error.InvalidPacket;
-        const revert_to: RevertTo = @enumFromInt(try reader.takeByte());
+        const revert_to: RevertTo = @fromBackingInt(@intCast(try reader.takeByte()));
 
         _ = try reader.takeInt(u16, byte_order); // Wire sequence; Inbox owns sequence tracking.
         if (try reader.takeInt(u32, byte_order) != 0) return error.InvalidPacket;
