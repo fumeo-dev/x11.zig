@@ -788,6 +788,37 @@ test "out-of-order waits preserve replies and interleaved events" {
     try std.testing.expectEqual(@as(u8, 2), event.bytes[0] & 0x7f);
 }
 
+test "transferred events survive Client-owned state cleanup" {
+    var client = initTestClient(std.testing.allocator);
+
+    const sequence = try client.inbox.registerRequest(.no_reply);
+    const bytes = makeClientTestPacket(2, @truncate(sequence), 0);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var event = client.inbox.popEvent() orelse return error.MissingEvent;
+    deinitTestClient(&client);
+
+    defer event.deinit();
+    try std.testing.expectEqual(@as(usize, 32), event.bytes.len);
+    try std.testing.expectEqual(@as(u8, 2), event.bytes[0] & 0x7f);
+}
+
+test "owned responses survive Client-owned state cleanup" {
+    var client = initTestClient(std.testing.allocator);
+
+    const registration = try registerClientTestRequest(&client, TestOwnedReplyRequest, .single);
+    const bytes = makeClientTestPacket(1, @truncate(registration.sequence), 0x7a);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var response = try client.wait(registration.cookie);
+    deinitTestClient(&client);
+
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u8, 0x7a), response.result.reply.bytes[0]);
+}
+
 test "decoder OutOfMemory preserves the packet for retry" {
     var client = initTestClient(std.testing.allocator);
     defer deinitTestClient(&client);

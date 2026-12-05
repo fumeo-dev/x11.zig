@@ -11,6 +11,7 @@ pub const Rectangle = @import("xproto/types.zig").Rectangle;
 pub const GetInputFocus = @import("xproto/requests/GetInputFocus.zig").GetInputFocus;
 pub const GetGeometry = @import("xproto/requests/GetGeometry.zig").GetGeometry;
 pub const MapWindow = @import("xproto/requests/MapWindow.zig").MapWindow;
+pub const CreateWindow = @import("xproto/requests/CreateWindow.zig").CreateWindow;
 
 pub const Expose = @import("xproto/events/Expose.zig").Expose;
 pub const KeyPress = @import("xproto/events/KeyPress.zig").KeyPress;
