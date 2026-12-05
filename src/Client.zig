@@ -309,7 +309,7 @@ fn makeCookie(
     sequence: u64,
 ) Cookie(RequestType) {
     const value = (@as(u128, client_id) << 64) | sequence;
-    return @fromBackingInt(@intCast(value));
+    return @enumFromInt(value);
 }
 
 fn responseOf(comptime CookieType: type) type {
@@ -318,7 +318,7 @@ fn responseOf(comptime CookieType: type) type {
 
 fn cookieSeq(self: *const Client, cookie: anytype) !u64 {
     const CookieType = @TypeOf(cookie);
-    const value: u128 = @backingInt(cookie);
+    const value: u128 = @intFromEnum(cookie);
     const client_id: u64 = @truncate(value >> 64);
     const sequence: u64 = @truncate(value);
 
