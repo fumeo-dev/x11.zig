@@ -41,7 +41,7 @@ pub const Response = struct {
     /// X11 protocol minor version.
     protocol_minor: ?u16 = null,
 
-    /// Failure or authentication reason.
+    /// Failure reason or authentication data (including protocol padding).
     reason: ?[]u8 = null,
 
     /// X server release number.
@@ -210,19 +210,23 @@ pub const Response = struct {
     pub fn deinit(self: *Response) void {
         if (self.reason) |reason| {
             self.allocator.free(reason);
+            self.reason = null;
         }
 
         if (self.vendor) |vendor| {
             self.allocator.free(vendor);
+            self.vendor = null;
         }
 
         if (self.pixmap_formats) |formats| {
             self.allocator.free(formats);
+            self.pixmap_formats = null;
         }
 
         if (self.roots) |roots| {
             freeScreens(self.allocator, roots);
             self.allocator.free(roots);
+            self.roots = null;
         }
     }
 };
@@ -243,7 +247,7 @@ pub fn perform(
 
     return switch (status) {
         .failed => readFailed(allocator, reader, request.byte_order),
-        .authenticate => readAuthenticate(allocator, reader),
+        .authenticate => readAuth(allocator, reader, request.byte_order),
         .success => readSuccess(allocator, reader, request.byte_order),
     };
 }
@@ -254,8 +258,8 @@ fn writeRequest(writer: *Writer, request: Request) !void {
     const name = request.authorization_protocol_name;
     const data = request.authorization_protocol_data;
 
-    const name_len = try castLength(name.len, error.AuthNameTooLong);
-    const data_len = try castLength(data.len, error.AuthDataTooLong);
+    const name_len = try castU16(name.len, error.AuthNameTooLong);
+    const data_len = try castU16(data.len, error.AuthDataTooLong);
 
     try writer.writeByte(switch (endian) {
         .big => 'B',
@@ -273,7 +277,7 @@ fn writeRequest(writer: *Writer, request: Request) !void {
     try writePadded(writer, data);
 }
 
-fn castLength(length: usize, comptime err: anytype) !u16 {
+fn castU16(length: usize, comptime err: anytype) !u16 {
     return std.math.cast(u16, length) orelse return err;
 }
 
@@ -286,8 +290,17 @@ fn padding(length: usize) usize {
     return (4 - (length & 3)) & 3;
 }
 
-fn skipPadding(reader: *Reader, length: usize) !void {
+fn skipPad(reader: *Reader, length: usize) !void {
     try reader.discardAll(padding(length));
+}
+
+fn readData(allocator: Allocator, reader: *Reader, units: u16) ![]u8 {
+    const length = @as(usize, units) * 4;
+    const data = try allocator.alloc(u8, length);
+    errdefer allocator.free(data);
+
+    try reader.readSliceAll(data);
+    return data;
 }
 
 fn readStatus(reader: *Reader) !Response.Status {
@@ -307,14 +320,16 @@ fn readFailed(
     const reason_len = try reader.takeByte();
     const protocol_major = try reader.takeInt(u16, endian);
     const protocol_minor = try reader.takeInt(u16, endian);
+    const data_units = try reader.takeInt(u16, endian);
 
-    try reader.discardAll(2);
+    const reason_size = @as(usize, reason_len);
+    const expected_size = reason_size + padding(reason_size);
+    if (@as(usize, data_units) * 4 != expected_size) return error.InvalidResponse;
 
     const reason = try allocator.alloc(u8, reason_len);
     errdefer allocator.free(reason);
-
     try reader.readSliceAll(reason);
-    try skipPadding(reader, reason.len);
+    try skipPad(reader, reason_size);
 
     return .{
         .allocator = allocator,
@@ -325,19 +340,14 @@ fn readFailed(
     };
 }
 
-fn readAuthenticate(
+fn readAuth(
     allocator: Allocator,
     reader: *Reader,
+    endian: Endian,
 ) !Response {
-    const reason_len = try reader.takeByte();
-
-    try reader.discardAll(7);
-
-    const reason = try allocator.alloc(u8, reason_len);
-    errdefer allocator.free(reason);
-
-    try reader.readSliceAll(reason);
-    try skipPadding(reader, reason.len);
+    try reader.discardAll(5);
+    const data_units = try reader.takeInt(u16, endian);
+    const reason = try readData(allocator, reader, data_units);
 
     return .{
         .allocator = allocator,
@@ -348,15 +358,20 @@ fn readAuthenticate(
 
 fn readSuccess(
     allocator: Allocator,
-    reader: *Reader,
+    stream: *Reader,
     endian: Endian,
 ) !Response {
-    try reader.discardAll(1);
+    try stream.discardAll(1);
 
-    const protocol_major = try reader.takeInt(u16, endian);
-    const protocol_minor = try reader.takeInt(u16, endian);
+    const protocol_major = try stream.takeInt(u16, endian);
+    const protocol_minor = try stream.takeInt(u16, endian);
+    const data_units = try stream.takeInt(u16, endian);
 
-    try reader.discardAll(2);
+    const data = try readData(allocator, stream, data_units);
+    defer allocator.free(data);
+
+    var body_reader = Reader.fixed(data);
+    const reader = &body_reader;
 
     const release_number = try reader.takeInt(u32, endian);
     const resource_id_base = try reader.takeInt(u32, endian);
@@ -384,9 +399,9 @@ fn readSuccess(
     errdefer allocator.free(vendor);
 
     try reader.readSliceAll(vendor);
-    try skipPadding(reader, vendor.len);
+    try skipPad(reader, vendor.len);
 
-    const formats = try readPixmapFormats(
+    const formats = try readFormats(
         allocator,
         reader,
         format_count,
@@ -427,7 +442,7 @@ fn readSuccess(
     };
 }
 
-fn readPixmapFormats(
+fn readFormats(
     allocator: Allocator,
     reader: *Reader,
     count: usize,
@@ -722,7 +737,7 @@ test "encodes the setup request with authorization" {
 }
 
 test "rejects an authorization protocol name that is too long" {
-    const name = [_]u8{0} ** 65536;
+    const name: [65536]u8 = @splat(0);
 
     var buffer: [12]u8 = undefined;
     var writer = Writer.fixed(&buffer);
@@ -737,7 +752,7 @@ test "rejects an authorization protocol name that is too long" {
 }
 
 test "rejects authorization data that is too long" {
-    const data = [_]u8{0} ** 65536;
+    const data: [65536]u8 = @splat(0);
 
     var buffer: [12]u8 = undefined;
     var writer = Writer.fixed(&buffer);
@@ -757,7 +772,7 @@ test "reads a failed setup response" {
         6,
         11, 0,
         0, 0,
-        0, 0,
+        2, 0,
         'd', 'e', 'n', 'i', 'e', 'd',
         0, 0,
     };
@@ -794,8 +809,8 @@ test "reads a failed setup response" {
 test "reads an authenticate setup response" {
     // zig fmt: off
     const bytes = [_]u8{
-        10,
-        0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0,
+        3, 0,
         'n', 'e', 'e', 'd', ' ', 'a', 'u', 't', 'h', '!',
         0, 0,
     };
@@ -803,9 +818,10 @@ test "reads an authenticate setup response" {
 
     var reader = Reader.fixed(&bytes);
 
-    var response = try readAuthenticate(
+    var response = try readAuth(
         std.testing.allocator,
         &reader,
+        .little,
     );
     defer response.deinit();
 
@@ -813,87 +829,36 @@ test "reads an authenticate setup response" {
         Response.Status.authenticate,
         response.status,
     );
-    try std.testing.expectEqualSlices(
-        u8,
-        "need auth!",
-        response.reason.?,
-    );
+    try std.testing.expectEqual(@as(usize, 12), response.reason.?.len);
+    try std.testing.expectEqualSlices(u8, "need auth!", response.reason.?[0..10]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0 }, response.reason.?[10..]);
 }
 
 test "reads a successful setup response" {
     // zig fmt: off
     const bytes = [_]u8{
-        0,
-        11, 0,
-        0, 0,
-        0, 0,
-
-        1, 0, 0, 0,
-        0, 0, 0, 0,
-        0xff, 0xff, 0xff, 0xff,
-        0, 0, 0, 0,
-
-        4, 0,
-        8, 0,
-        1,
-        1,
-        0,
-        1,
-        32,
-        32,
-        8,
-        8,
-        8,
-        255,
-        0, 0, 0, 0,
-
-        'T', 'E', 'S', 'T',
-        0, 0, 0, 0,
-
-        24,
-        32,
-        32,
-        0, 0, 0, 0, 0,
-
-        24,
-        0,
-        1, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-
-        0x10, 0x00, 0x00, 0x00,
-        0x08, 0x00,
-        0x10, 0x00,
-
-        0,
-        1,
-        24,
-
-        0x33, 0x22, 0x11, 0x00,
+        0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x1d, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01,
+        0x20, 0x20, 0x08, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0x54, 0x45, 0x53, 0x54, 0x18, 0x20, 0x20, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x00, 0x08, 0x00, 0x10, 0x00, 0x08, 0x00,
+        0x08, 0x00, 0x10, 0x00, 0x33, 0x22, 0x11, 0x00,
+        0x00, 0x01, 0x18, 0x01, 0x08, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+        0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00,
-        0xff, 0xff, 0xff, 0xff,
-        0x00, 0x00, 0x00, 0x00,
-
-        8,
-        0,
-        1, 0,
-        0, 0, 0, 0,
-
-        0x20, 0x00, 0x00, 0x00,
-        4,
-        8,
-        0x00, 0x00,
-        0x00, 0x00,
-
-        0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,
-
-        0, 0, 0, 0,
     };
     // zig fmt: on
 
     var reader = Reader.fixed(&bytes);
+
+    try std.testing.expectEqual(Response.Status.success, try readStatus(&reader));
 
     var response = try readSuccess(
         std.testing.allocator,

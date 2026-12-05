@@ -1,0 +1,280 @@
+//! Shared X11 protocol response types and request-contract validation.
+
+const std = @import("std");
+
+/// Core X11 protocol declarations, exported from one flat namespace.
+pub const xproto = @import("protocol/xproto.zig");
+
+/// Describes how many successful responses a request produces.
+pub const ResponseKind = enum {
+    /// The request produces no reply; completion is established by sequence progress.
+    no_reply,
+
+    /// The request produces exactly one reply.
+    single,
+
+    /// The request may produce multiple replies before it completes.
+    multiple,
+};
+
+/// A decoded X11 protocol error.
+///
+/// The sequence is the 16-bit value from the wire. Inbox is responsible for
+/// extending it to the full client-side request sequence.
+pub const X11Error = struct {
+    code: u8,
+    sequence: u16,
+    bad_value: u32,
+    minor_opcode: u16,
+    major_opcode: u8,
+
+    /// Decodes one complete 32-byte X11 error packet.
+    pub fn decode(bytes: []const u8, byte_order: std.builtin.Endian) !X11Error {
+        if (bytes.len != 32) return error.InvalidPacket;
+
+        var reader: std.Io.Reader = .fixed(bytes);
+
+        if (try reader.takeByte() != 0) return error.InvalidPacket;
+
+        const code = try reader.takeByte();
+        const sequence = try reader.takeInt(u16, byte_order);
+        const bad_value = try reader.takeInt(u32, byte_order);
+        const minor_opcode = try reader.takeInt(u16, byte_order);
+        const major_opcode = try reader.takeByte();
+
+        try reader.discardAll(21);
+
+        return .{
+            .code = code,
+            .sequence = sequence,
+            .bad_value = bad_value,
+            .minor_opcode = minor_opcode,
+            .major_opcode = major_opcode,
+        };
+    }
+};
+
+fn replyHasDeinit(comptime Reply: type) bool {
+    return switch (@typeInfo(Reply)) {
+        .@"struct", .@"union" => @hasDecl(Reply, "deinit"),
+        else => false,
+    };
+}
+
+/// Produces an owning response type specialized for a request's response kind.
+///
+/// Reply types that own allocations may expose
+/// `pub fn deinit(self: *Reply, allocator: std.mem.Allocator) void`.
+/// Fixed-size reply types do not need a deinitializer.
+pub fn Response(comptime Reply: type, comptime kind: ResponseKind) type {
+    if (kind == .no_reply and Reply != void) {
+        @compileError("no-reply requests must declare Reply = void");
+    }
+    if (kind != .no_reply and Reply == void) {
+        @compileError("reply-bearing requests must declare a non-void Reply");
+    }
+
+    return struct {
+        const Self = @This();
+
+        /// Only variants valid for this response kind are present.
+        pub const Result = switch (kind) {
+            .no_reply => union(enum) {
+                success: void,
+                x11_error: X11Error,
+            },
+            .single => union(enum) {
+                reply: Reply,
+                x11_error: X11Error,
+            },
+            .multiple => union(enum) {
+                reply: Reply,
+                done: void,
+                x11_error: X11Error,
+            },
+        };
+
+        allocator: std.mem.Allocator,
+        result: Result,
+
+        /// Releases any memory owned by the decoded reply.
+        pub fn deinit(self: *Self) void {
+            if (comptime kind != .no_reply) {
+                if (comptime replyHasDeinit(Reply)) {
+                    switch (self.result) {
+                        .reply => |*reply| reply.deinit(self.allocator),
+                        else => {},
+                    }
+                }
+            }
+
+            self.* = undefined;
+        }
+    };
+}
+
+/// Returns the response type associated with a request declaration.
+pub fn ResponseFor(comptime Request: type) type {
+    validateRequest(Request);
+    return Response(Request.Reply, Request.response_kind);
+}
+
+/// Checks the compile-time shape of a request declaration.
+pub fn validateRequest(comptime Request: type) void {
+    if (!@hasDecl(Request, "opcode")) {
+        @compileError("request is missing `opcode`");
+    }
+    if (@TypeOf(Request.opcode) != u8) {
+        @compileError("request `opcode` must be declared as u8");
+    }
+    if (!@hasDecl(Request, "response_kind")) {
+        @compileError("request is missing `response_kind`");
+    }
+    if (@TypeOf(Request.response_kind) != ResponseKind) {
+        @compileError("request `response_kind` must be protocol.ResponseKind");
+    }
+    if (!@hasDecl(Request, "Reply")) {
+        @compileError("request is missing its nested `Reply` type");
+    }
+    if (!@hasDecl(Request, "encode")) {
+        @compileError("request is missing `encode`");
+    }
+
+    if (Request.response_kind == .no_reply) {
+        if (Request.Reply != void) {
+            @compileError("no-reply requests must declare Reply = void");
+        }
+        if (@hasDecl(Request, "decode")) {
+            @compileError("no-reply requests must not declare `decode`");
+        }
+    } else {
+        if (Request.Reply == void) {
+            @compileError("reply-bearing requests must declare a non-void Reply");
+        }
+        if (!@hasDecl(Request, "decode")) {
+            @compileError("reply-bearing requests must declare `decode`");
+        }
+    }
+
+    if (@hasDecl(Request, "isFinalReply") and Request.response_kind != .multiple) {
+        @compileError("`isFinalReply` is only valid for multiple-response requests");
+    }
+}
+
+test "response result variants specialize by response kind" {
+    const NoReplyResponse = Response(void, .no_reply);
+    const SingleResponse = Response(u32, .single);
+    const MultipleResponse = Response(u32, .multiple);
+
+    var no_reply: NoReplyResponse = .{
+        .allocator = std.testing.allocator,
+        .result = .success,
+    };
+    defer no_reply.deinit();
+    try std.testing.expect(no_reply.result == .success);
+
+    var single: SingleResponse = .{
+        .allocator = std.testing.allocator,
+        .result = .{ .reply = 42 },
+    };
+    defer single.deinit();
+    try std.testing.expectEqual(@as(u32, 42), single.result.reply);
+
+    var multiple: MultipleResponse = .{
+        .allocator = std.testing.allocator,
+        .result = .done,
+    };
+    defer multiple.deinit();
+    try std.testing.expect(multiple.result == .done);
+}
+
+test "request validation covers multiple-response requests" {
+    const MultipleRequest = struct {
+        pub const opcode: u8 = 200;
+        pub const response_kind: ResponseKind = .multiple;
+        pub const Reply = struct {
+            value: u8,
+        };
+
+        pub fn encode(_: @This(), _: *std.Io.Writer, _: std.builtin.Endian) !void {}
+
+        pub fn decode(
+            _: std.mem.Allocator,
+            _: []const u8,
+            _: std.builtin.Endian,
+        ) !Reply {
+            return .{ .value = 1 };
+        }
+
+        pub fn isFinalReply(_: Reply) bool {
+            return false;
+        }
+    };
+
+    const MultipleResponse = ResponseFor(MultipleRequest);
+    var response: MultipleResponse = .{
+        .allocator = std.testing.allocator,
+        .result = .{ .reply = .{ .value = 7 } },
+    };
+    defer response.deinit();
+
+    try std.testing.expectEqual(@as(u8, 7), response.result.reply.value);
+}
+
+test "response deinitializes allocator-owned reply values" {
+    const OwnedReply = struct {
+        bytes: []u8,
+
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            allocator.free(self.bytes);
+        }
+    };
+
+    const OwnedResponse = Response(OwnedReply, .single);
+    var response: OwnedResponse = .{
+        .allocator = std.testing.allocator,
+        .result = .{
+            .reply = .{
+                .bytes = try std.testing.allocator.dupe(u8, "reply"),
+            },
+        },
+    };
+    response.deinit();
+}
+
+test "decodes a shared X11 error packet" {
+    const bytes = [_]u8{
+        0,    3,    0x12, 0x34,
+        0x01, 0x02, 0x03, 0x04,
+        0x00, 0x05, 6,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,
+    };
+
+    const decoded = try X11Error.decode(&bytes, .big);
+    try std.testing.expectEqual(@as(u8, 3), decoded.code);
+    try std.testing.expectEqual(@as(u16, 0x1234), decoded.sequence);
+    try std.testing.expectEqual(@as(u32, 0x01020304), decoded.bad_value);
+    try std.testing.expectEqual(@as(u16, 5), decoded.minor_opcode);
+    try std.testing.expectEqual(@as(u8, 6), decoded.major_opcode);
+}
+
+test "rejects malformed X11 error packets" {
+    const short_bytes: [31]u8 = @splat(0);
+
+    try std.testing.expectError(
+        error.InvalidPacket,
+        X11Error.decode(&short_bytes, .little),
+    );
+
+    var bytes: [32]u8 = @splat(0);
+    bytes[0] = 1;
+
+    try std.testing.expectError(
+        error.InvalidPacket,
+        X11Error.decode(&bytes, .little),
+    );
+}
