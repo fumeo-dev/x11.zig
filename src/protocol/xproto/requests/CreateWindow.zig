@@ -65,16 +65,20 @@ test "encodes CreateWindow with an exposure event mask" {
         .event_mask = CreateWindow.exposure_mask,
     }, &writer, .little);
 
-    try std.testing.expectEqualSlices(u8, &.{
-        1, 0, 9, 0,
+    const expected = [_]u8{
+        1,    0,    9,    0,
         0x44, 0x33, 0x22, 0x11,
         0x88, 0x77, 0x66, 0x55,
         0xfe, 0xff, 0x02, 0x00,
         0x40, 0x00, 0x30, 0x00,
-        0x00, 0x00,
-        0x01, 0x00,
+        0x00, 0x00, 0x01, 0x00,
         0x00, 0x00, 0x00, 0x00,
         0x00, 0x08, 0x00, 0x00,
         0x00, 0x80, 0x00, 0x00,
-    }, writer.buffered());
+    };
+    try std.testing.expectEqualSlices(
+        u8,
+        &expected,
+        writer.buffered(),
+    );
 }
