@@ -1,0 +1,227 @@
+# Architecture
+
+This document describes the current implementation. It records responsibilities,
+ownership, and invariants; it is not a list of proposed features. Update it when
+an implementation change alters one of those contracts.
+
+## Design intent
+
+x11.zig is a low-level, Zig-native X11 client library. It should expose X11
+concepts and protocol behavior without depending on Xlib or XCB, while keeping
+ownership and transport behavior explicit.
+
+Prefer the smallest design that preserves correctness. Keep transport, setup,
+protocol definitions, packet routing, and client orchestration distinct.
+
+## Module boundaries
+
+```text
+Display --describes--> Connection --transports bytes--> Handshake
+                         ^                                  |
+                         |                                  | setup result
+                         |                                  v
+                         +----------- Client <--------------+
+                                        |
+                          +-------------+-------------+
+                          |                           |
+                       protocol                      Inbox
+                    encode/decode              frame and route raw packets
+```
+
+The diagram describes responsibility, not an exact call graph. `Client` owns
+the `Connection` and `Inbox`, performs setup through `Handshake`, and delegates
+wire encoding/decoding to request and event declarations in `protocol`.
+
+| Module | Owns / does | Does not do |
+| --- | --- | --- |
+| `Display.zig` | Describes a Unix socket path or TCP host and port. | Parse `DISPLAY`, resolve display numbers, connect, or perform I/O. |
+| `Connection.zig` | Opens the endpoint and owns the stream plus reader/writer buffers. | Interpret X11 packets or perform setup. |
+| `Handshake.zig` | Encodes the setup request and parses success, failure, and authentication-required responses. | Open or own the transport. |
+| `protocol.zig` | Defines shared response types, request contracts, X11 errors, and the flat `protocol.xproto` namespace. | Own a connection or route packets. |
+| `Inbox.zig` | Frames raw server packets, tracks request sequences, stores replies/errors, and queues events. | Own `Connection`, Cookies, or typed decoders. |
+| `Client.zig` | Owns the initialized session and coordinates request submission, Cookies, replies, errors, and events. | Reimplement transport or handshake behavior. |
+
+`Inbox` is an implementation module. Core protocol declarations are exposed
+through the flat `protocol.xproto` namespace, for example
+`protocol.xproto.GetGeometry` and `protocol.xproto.Expose`.
+
+## Opening a client
+
+`Client.open()` and `Client.openWithOptions()` open a `Connection`, perform the
+X11 setup handshake, require a successful setup status, and initialize the
+`Inbox` with the byte order selected by the client in `OpenOptions` (native
+byte order by default). The setup response is retained by the
+Client because it contains server information such as screens and resource ID
+allocation fields.
+
+`Display` is an explicit endpoint value. Display-string parsing and Xauthority
+discovery are separate concerns and should not be inserted into
+`Connection.open()`.
+
+`Handshake.Response` intentionally remains a status-plus-optional-fields
+structure. The standalone handshake API must represent success, failure, and
+authentication-required outcomes. `Client.open()` only returns on success,
+but uses the same public response representation. Do not replace this with a
+second public result model merely to avoid optional-field access.
+
+## Request declaration contract
+
+A request declaration supplies compile-time metadata and wire operations:
+
+- `opcode: u8`
+- `response_kind: protocol.ResponseKind`
+- `Reply`, with `void` for no-reply requests
+- `encode(self, writer, byte_order)`
+- `decode(allocator, bytes, byte_order)` for reply-bearing requests
+- optional `isFinalReply(reply)` for multiple-response requests
+
+`protocol.validateRequest()` checks the declaration's required shape at
+compile time. `protocol.ResponseFor(Request)` specializes the response type,
+so callers do not need to name the reply type when waiting on a Cookie.
+
+## Request lifecycle
+
+The public request path is:
+
+```zig
+const cookie = try client.send(request);
+try client.flush(); // Optional if a later wait flushes the writer.
+var response = try client.wait(cookie);
+defer response.deinit();
+```
+
+- `send()` validates the Client, encodes the request, validates its framing,
+  registers request state, and writes to the buffered connection writer. It
+  does not explicitly flush.
+- `flush()` sends buffered request bytes.
+- `wait(cookie)` validates the typed Cookie, receives and routes packets as
+  necessary, and returns the matching typed reply, X11 error, no-reply success,
+  or multiple-response completion result.
+- For multiple-response requests, each `wait()` consumes one reply. A later
+  call returns `.done` after completion is established.
+- `discard(cookie)` abandons the caller's result. It does not cancel the request
+  on the X server.
+- `waitEvent()` transfers the oldest queued raw event to the caller.
+
+There is no separate no-reply `check()` method in the current API. A no-reply
+`wait()` waits for completion and returns success or the associated X11 error.
+A separate `check()` convenience should not be added without defining how it
+relates to `wait()`, unclaimed errors, and fire-and-forget requests.
+
+## Cookie identity
+
+`Client.Cookie(RequestType)` is a typed, copyable opaque enum. Its current
+128-bit backing value contains a Client identity in the upper 64 bits and an
+unpredictable per-request token in the lower 64 bits. The Client maintains
+token-to-sequence and sequence-to-token maps. `Inbox` separately stores the
+full request sequence and the request type identity used to reject mismatched
+Cookies.
+
+Copies of a Cookie share one request lifecycle. A Cookie from another Client,
+a Cookie of the wrong request type, or a Cookie whose request was consumed or
+discarded is rejected.
+
+This describes the implementation, not a claim that the two maps and
+per-request secure random token are the simplest possible design. Cookie
+identity, request retirement, unobserved requests, error delivery, and
+submission cost are linked design questions. Evaluate them together, preserve
+the validation guarantees that matter, and benchmark before optimizing.
+
+## Inbox and sequence tracking
+
+The X11 wire carries a 16-bit request sequence. The Client and Inbox track the
+full request sequence as a 64-bit value and reconstruct incoming 16-bit values
+relative to a sequence anchor.
+
+The main state has distinct meanings:
+
+- `requests_sent`: highest sequence assigned to an application or internal
+  synchronization request.
+- `sequence_anchor`: reference used to reconstruct full sequence values from
+  incoming 16-bit wire values.
+- `requests_done`: highest sequence known to have been processed by the server.
+- `entries`: per-request state and any queued raw reply/error packets.
+- `events`: FIFO of independently owned raw event packets.
+- `synchronization_sequence`: the optional internal `GetInputFocus` barrier.
+
+Replies and events share one ordered byte stream. Sequence progress establishes
+completion of earlier no-reply requests and helps detect missing replies.
+`KeymapNotify` is special because it has no sequence field. `GenericEvent` has
+a variable-length payload and is framed using its length field.
+
+The Client queues at most one synchronization request at a time. A
+`GetInputFocus` reply establishes a known point of server progress and keeps
+the 16-bit wire sequence from becoming ambiguous as the full sequence grows.
+
+`Inbox` stores raw packets only. Typed reply decoding belongs to `Client` and
+the request declaration, so packet framing does not depend on protocol types.
+
+## Ownership and lifetime
+
+| Value / resource | Owner | Lifetime rule |
+| --- | --- | --- |
+| `Display` path and host slices | Caller | Borrowed; must remain valid while opening the connection. |
+| Allocator and `Io` | Caller | Borrowed by the library; must outlive resources created with them. |
+| Stream and connection buffers | `Connection` (then `Client`) | Released by `Connection.close()` or the owning Client. A live Connection is an owning value and must not be copied. |
+| Setup response | `Client` after open | Released by `Client.close()`. A standalone `Handshake.Response` owns its allocated fields and must be deinitialized once. |
+| Inbox entries and queued packets/events | `Inbox` (owned by Client) | Released when consumed/retired or when the Inbox is deinitialized. |
+| Cookie | Caller value; request state belongs to Client/Inbox | Copying the value does not copy or extend the request lifecycle. |
+| Decoded response | Caller | Owns decoded allocations and must call `deinit()` exactly once. |
+| Transferred event | Caller | Owns raw packet bytes and must call `deinit()` exactly once. |
+
+An initialized Client is single-threaded and must not be copied. `Client.close()`
+is idempotent and does not flush pending output. `Connection.close()` is not
+idempotent. Responses and events transferred to callers can outlive the Client
+provided their allocator remains alive.
+
+Treat owning `Handshake.Response`, response, and event values as move-only in
+practice: do not copy them and then deinitialize multiple copies.
+
+## Error behavior
+
+Failures fall into different categories:
+
+1. **X11 request errors** are decoded as `protocol.X11Error` and returned in the
+   response associated with the originating request.
+2. **Request-local decoding errors** can abandon that Cookie without
+   necessarily making the whole Client unusable. An `OutOfMemory` failure while
+   decoding a reply leaves the buffered packet available for retry.
+3. **Transport and packet-framing errors** can leave the stream partially
+   consumed. The Client records the first such failure and rejects later
+   operations.
+4. **Handshake failures** retain the server's reason in `Handshake.Response`,
+   but `Client.open()` currently maps non-success statuses to generic errors.
+   Preserving that diagnostic through the high-level API is an open issue.
+
+The public Client methods use inferred error sets and the sticky failure field
+is `?anyerror`. Whether named public error sets improve usability is an open
+question; document fatal versus request-local failures before changing this.
+
+## Current protocol scope
+
+The current core protocol surface is intentionally small: four requests
+(`GetInputFocus`, `GetGeometry`, `MapWindow`, and `CreateWindow`) and two event
+decoders (`Expose` and `KeyPress`). `CreateWindow` currently exposes the
+attribute value-list used by the integration scenario, not the complete
+X11 window attribute set.
+
+The library does not yet provide display-string parsing, automatic Xauthority
+discovery, non-blocking event polling, resource ID allocation, broad core
+protocol coverage, extension request dispatch, or BIG-REQUESTS negotiation.
+These are missing capabilities, not reasons to blur the existing module
+boundaries.
+
+## Design questions under review
+
+The following concerns are linked and should be designed together:
+
+- Cookie identity, request retirement, unobserved requests, and delivery of
+  unclaimed X11 errors.
+- Packet allocation limits and public error behavior.
+- Core versus extension request dispatch, BIG-REQUESTS, protocol generation,
+  and reusable value-list encoding.
+- Display discovery and authorization, resource ID allocation, and
+  non-blocking event-loop integration.
+
+The related GitHub issues are the current discussion records. An issue is a
+proposal until a design is explicitly accepted and implemented.
