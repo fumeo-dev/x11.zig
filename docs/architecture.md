@@ -144,6 +144,12 @@ The main state has distinct meanings:
 - `events`: FIFO of independently owned raw event packets.
 - `synchronization_sequence`: the optional internal `GetInputFocus` barrier.
 
+The event FIFO and each entry's response FIFO use `std.Deque`. The Inbox owns
+queued packet payloads: `popEvent()` transfers an event to its caller, while
+consuming a response releases its packet. Inbox deinitialization releases all
+queued payloads before releasing each Deque's backing storage. `discard()`
+likewise releases the abandoned entry's queued responses.
+
 Replies and events share one ordered byte stream. Sequence progress establishes
 completion of earlier no-reply requests and helps detect missing replies.
 `KeymapNotify` is special because it has no sequence field. `GenericEvent` has
