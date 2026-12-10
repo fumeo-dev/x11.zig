@@ -76,19 +76,19 @@ const Entry = struct {
     discarded: bool = false,
     final_reply_received: bool = false,
     terminal_error_received: bool = false,
-    responses: std.ArrayList(Packet) = .empty,
-    response_head: usize = 0,
+    responses: std.Deque(Packet) = .empty,
 
     fn deinit(self: *Entry, allocator: Allocator) void {
-        for (self.responses.items[self.response_head..]) |*packet| {
-            packet.deinit();
+        while (self.responses.popFront()) |packet| {
+            var owned_packet = packet;
+            owned_packet.deinit();
         }
         self.responses.deinit(allocator);
         self.* = undefined;
     }
 
     fn hasResponses(self: *const Entry) bool {
-        return self.response_head < self.responses.items.len;
+        return self.responses.len != 0;
     }
 };
 
@@ -110,8 +110,7 @@ entries: std.array_hash_map.Auto(u64, Entry) = .empty,
 /// authoritative store; this heap only makes tombstone retirement efficient.
 discarded_sequences: std.ArrayList(u64) = .empty,
 
-events: std.ArrayList(Event) = .empty,
-event_head: usize = 0,
+events: std.Deque(Event) = .empty,
 
 synchronization_sequence: ?u64 = null,
 
@@ -138,8 +137,9 @@ pub fn deinit(self: *Inbox) void {
     }
     self.entries.deinit(self.allocator);
 
-    for (self.events.items[self.event_head..]) |*event| {
-        event.deinit();
+    while (self.events.popFront()) |event| {
+        var owned_event = event;
+        owned_event.deinit();
     }
     self.events.deinit(self.allocator);
     self.discarded_sequences.deinit(self.allocator);
@@ -250,7 +250,7 @@ pub fn receive(self: *Inbox, reader: *Reader) !void {
     if (is_event) {
         var event = try self.readEvent(reader, &header, sequence, extra_len);
         errdefer event.deinit();
-        try self.events.append(self.allocator, event);
+        try self.events.pushBack(self.allocator, event);
         return;
     }
 
@@ -281,7 +281,7 @@ pub fn receive(self: *Inbox, reader: *Reader) !void {
 
     var packet = try self.readPacket(reader, &header, if (is_error) .x11_error else .reply, full_sequence, extra_len);
     errdefer packet.deinit();
-    try entry.responses.append(self.allocator, packet);
+    try entry.responses.pushBack(self.allocator, packet);
 
     if (is_error) entry.terminal_error_received = true;
     if (is_error or entry.kind == .single) {
@@ -396,7 +396,7 @@ fn readU32(bytes: *const [32]u8, offset: usize, byte_order: Endian) u32 {
 pub fn status(self: *const Inbox, sequence: u64) !RequestState {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
     if (entry.discarded or entry.synchronization) return error.InvalidSequence;
-    if (entry.hasResponses()) return .{ .packet = &entry.responses.items[entry.response_head] };
+    if (entry.responses.frontPtr()) |packet| return .{ .packet = packet };
 
     return switch (entry.kind) {
         .no_reply => if (sequence <= self.requests_done) .success else .pending,
@@ -428,14 +428,12 @@ pub fn consume(self: *Inbox, sequence: u64) !void {
         return error.NoResponseAvailable;
     }
 
-    const index = entry.response_head;
-    const packet_kind = entry.responses.items[index].kind;
-    entry.responses.items[index].deinit();
-    entry.response_head += 1;
+    var packet = entry.responses.popFront().?;
+    const packet_kind = packet.kind;
+    packet.deinit();
 
     const has_more = entry.hasResponses();
     const should_remove = !has_more and (packet_kind == .x11_error or entry.kind == .single);
-    compact(&entry.responses, &entry.response_head);
 
     if (should_remove) {
         self.removeEntry(sequence);
@@ -452,11 +450,11 @@ pub fn markFinal(self: *Inbox, sequence: u64) !void {
         return error.InvalidRequestKind;
     }
     if (!entry.hasResponses()) return error.NoResponseAvailable;
-    if (entry.responses.items[entry.response_head].kind != .reply) {
+    if (entry.responses.frontPtr().?.kind != .reply) {
         return error.InvalidPacket;
     }
 
-    if (entry.response_head + 1 < entry.responses.items.len) {
+    if (entry.responses.len > 1) {
         return error.RepliesAfterFinalReply;
     }
 
@@ -501,12 +499,12 @@ pub fn discard(self: *Inbox, sequence: u64) !void {
 
     try self.discarded_sequences.ensureUnusedCapacity(self.allocator, 1);
 
-    for (entry.responses.items[entry.response_head..]) |*packet| {
-        packet.deinit();
+    while (entry.responses.popFront()) |packet| {
+        var owned_packet = packet;
+        owned_packet.deinit();
     }
     entry.responses.deinit(self.allocator);
     entry.responses = .empty;
-    entry.response_head = 0;
     entry.discarded = true;
 
     self.pushDiscarded(sequence);
@@ -515,32 +513,7 @@ pub fn discard(self: *Inbox, sequence: u64) !void {
 /// Transfers the oldest queued event to the caller. The caller owns the
 /// returned event and must call `deinit`.
 pub fn popEvent(self: *Inbox) ?Event {
-    if (self.event_head >= self.events.items.len) return null;
-
-    const event = self.events.items[self.event_head];
-    self.events.items[self.event_head] = undefined;
-    self.event_head += 1;
-    compact(&self.events, &self.event_head);
-    return event;
-}
-
-fn compact(items: anytype, head: *usize) void {
-    const len = items.items.len;
-    const consumed = head.*;
-    if (consumed == 0) return;
-
-    if (consumed == len) {
-        items.items = items.items[0..0];
-        head.* = 0;
-        return;
-    }
-
-    const remaining = len - consumed;
-    if (consumed < 64 or consumed < remaining) return;
-
-    @memmove(items.items[0..remaining], items.items[consumed..]);
-    items.items = items.items[0..remaining];
-    head.* = 0;
+    return self.events.popFront();
 }
 
 fn advanceDone(self: *Inbox, sequence: u64) void {
@@ -672,6 +645,25 @@ test "transferred events survive Inbox deinitialization" {
     try std.testing.expectEqual(@as(u8, 2), event.bytes[0] & 0x7f);
 }
 
+test "Inbox deinitialization releases queued event and reply payloads" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.multiple);
+    const event_bytes = makeEvent(2, 0, .little);
+    var event_reader = Reader.fixed(&event_bytes);
+    try inbox.receive(&event_reader);
+
+    const first_reply = makeReply(@truncate(sequence), .little);
+    var first_reader = Reader.fixed(&first_reply);
+    try inbox.receive(&first_reader);
+    const second_reply = makeReply(@truncate(sequence), .little);
+    var second_reader = Reader.fixed(&second_reply);
+    try inbox.receive(&second_reader);
+    try std.testing.expectEqual(@as(usize, 1), inbox.events.len);
+    try std.testing.expectEqual(@as(usize, 2), inbox.entries.getPtr(sequence).?.responses.len);
+}
+
 test "single reply is retained until consumed" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
@@ -753,6 +745,50 @@ test "multiple replies preserve FIFO order and finish after completion" {
     try inbox.finish(sequence);
 }
 
+test "multiple reply queue preserves FIFO order through wraparound and growth" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.multiple);
+    try inbox.entries.getPtr(sequence).?.responses.ensureTotalCapacityPrecise(
+        inbox.allocator,
+        4,
+    );
+
+    for (1..5) |reply_number| {
+        var bytes = makeReply(@truncate(sequence), .little);
+        bytes[1] = @intCast(reply_number);
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+    }
+
+    for (1..3) |reply_number| {
+        const state = try inbox.status(sequence);
+        try std.testing.expect(std.meta.activeTag(state) == .packet);
+        try std.testing.expectEqual(@as(u8, @intCast(reply_number)), state.packet.bytes[1]);
+        try inbox.consume(sequence);
+    }
+
+    for (5..8) |reply_number| {
+        var bytes = makeReply(@truncate(sequence), .little);
+        bytes[1] = @intCast(reply_number);
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+    }
+
+    for (3..8) |reply_number| {
+        const state = try inbox.status(sequence);
+        try std.testing.expect(std.meta.activeTag(state) == .packet);
+        try std.testing.expectEqual(@as(u8, @intCast(reply_number)), state.packet.bytes[1]);
+        if (reply_number == 7) try inbox.markFinal(sequence);
+        try inbox.consume(sequence);
+    }
+
+    const state = try inbox.status(sequence);
+    try std.testing.expect(std.meta.activeTag(state) == .done);
+    try inbox.finish(sequence);
+}
+
 test "X11 errors are terminal for single requests" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
@@ -774,6 +810,12 @@ test "discard suppresses late replies and retires on later sequence progress" {
     defer inbox.deinit();
 
     const sequence = try inbox.registerRequest(.multiple);
+    const first_queued_reply = makeReply(@truncate(sequence), .little);
+    var first_queued_reader = Reader.fixed(&first_queued_reply);
+    try inbox.receive(&first_queued_reader);
+    const second_queued_reply = makeReply(@truncate(sequence), .little);
+    var second_queued_reader = Reader.fixed(&second_queued_reply);
+    try inbox.receive(&second_queued_reader);
     try inbox.discard(sequence);
     _ = try inbox.registerRequest(.no_reply);
 
@@ -809,6 +851,39 @@ test "events are FIFO and KeymapNotify has no sequence" {
     defer keymap.deinit();
     try std.testing.expectEqual(@as(?u64, null), keymap.sequence);
     try std.testing.expectEqual(@as(u8, 11), keymap.bytes[0] & 0x7f);
+    try std.testing.expect(inbox.popEvent() == null);
+}
+
+test "event queue preserves FIFO order through wraparound and growth" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    try inbox.events.ensureTotalCapacityPrecise(inbox.allocator, 4);
+
+    for (2..6) |event_type| {
+        const bytes = makeEvent(@intCast(event_type), 0, .little);
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+    }
+
+    for (2..4) |event_type| {
+        var event = inbox.popEvent().?;
+        try std.testing.expectEqual(@as(u8, @intCast(event_type)), event.bytes[0] & 0x7f);
+        event.deinit();
+    }
+
+    for (6..9) |event_type| {
+        const bytes = makeEvent(@intCast(event_type), 0, .little);
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+    }
+
+    for (4..9) |event_type| {
+        var event = inbox.popEvent().?;
+        try std.testing.expectEqual(@as(u8, @intCast(event_type)), event.bytes[0] & 0x7f);
+        event.deinit();
+    }
+
     try std.testing.expect(inbox.popEvent() == null);
 }
 

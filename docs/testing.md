@@ -45,7 +45,8 @@ The core unit suite exercises:
 - `Client`: typed Cookies, request validation, waits, errors, ownership, and
   client-side lifecycle transitions.
 - `Inbox`: packet framing, sequence reconstruction, synchronization, reply
-  routing, events, and discarded-request retirement.
+  routing, event and response FIFO wraparound/growth, ownership transfer, and
+  discarded-request retirement.
 - `Handshake`: setup request encoding and setup response parsing.
 - `protocol`: shared responses, request-contract checks, and X11 error decoding.
 - Core request/event declarations: byte encoding and typed decoding.
