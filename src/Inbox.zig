@@ -79,9 +79,9 @@ const Entry = struct {
     responses: std.Deque(Packet) = .empty,
 
     fn deinit(self: *Entry, allocator: Allocator) void {
-        while (self.responses.popFront()) |packet| {
-            var owned_packet = packet;
-            owned_packet.deinit();
+        while (self.responses.len != 0) {
+            var packet = self.responses.popFront().?;
+            packet.deinit();
         }
         self.responses.deinit(allocator);
         self.* = undefined;
@@ -137,9 +137,9 @@ pub fn deinit(self: *Inbox) void {
     }
     self.entries.deinit(self.allocator);
 
-    while (self.events.popFront()) |event| {
-        var owned_event = event;
-        owned_event.deinit();
+    while (self.events.len != 0) {
+        var event = self.events.popFront().?;
+        event.deinit();
     }
     self.events.deinit(self.allocator);
     self.discarded_sequences.deinit(self.allocator);
@@ -499,9 +499,9 @@ pub fn discard(self: *Inbox, sequence: u64) !void {
 
     try self.discarded_sequences.ensureUnusedCapacity(self.allocator, 1);
 
-    while (entry.responses.popFront()) |packet| {
-        var owned_packet = packet;
-        owned_packet.deinit();
+    while (entry.responses.len != 0) {
+        var packet = entry.responses.popFront().?;
+        packet.deinit();
     }
     entry.responses.deinit(self.allocator);
     entry.responses = .empty;
@@ -615,6 +615,41 @@ fn writeU16(bytes: []u8, offset: usize, value: u16, byte_order: Endian) void {
             bytes[offset + 1] = @truncate(value);
         },
     }
+}
+
+fn enqueueEventWithAllocator(allocator: Allocator) !void {
+    var inbox = Inbox.init(allocator, .little);
+    defer inbox.deinit();
+
+    const bytes = makeEvent(2, 0, .little);
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+}
+
+fn enqueueReplyWithAllocator(allocator: Allocator) !void {
+    var inbox = Inbox.init(allocator, .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    const bytes = makeReply(@truncate(sequence), .little);
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+}
+
+test "event queue insertion cleans up on allocation failure" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        enqueueEventWithAllocator,
+        .{},
+    );
+}
+
+test "response queue insertion cleans up on allocation failure" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        enqueueReplyWithAllocator,
+        .{},
+    );
 }
 
 test "reserveRequestEntries preflights sequence exhaustion" {
