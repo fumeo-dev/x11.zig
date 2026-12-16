@@ -176,7 +176,7 @@ pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
 
         switch (state) {
             .pending => {
-                if (self.needsWaitSync(RequestType)) {
+                if (self.needsWaitSync(RequestType, sequence)) {
                     // No-reply and multiple-response requests may need a barrier
                     // to establish completion when no further packet arrives.
                     try self.queueSync();
@@ -357,9 +357,10 @@ fn cookieSeq(self: *const Client, cookie: anytype) !u64 {
 fn needsWaitSync(
     self: *const Client,
     comptime RequestType: type,
+    sequence: u64,
 ) bool {
     return switch (RequestType.response_kind) {
-        .no_reply, .multiple => self.inbox.synchronization_sequence == null,
+        .no_reply, .multiple => self.inbox.last_sequence_expected <= sequence,
         .single => false,
     };
 }
@@ -386,45 +387,31 @@ fn validateBytes(
 }
 
 fn registerRequest(self: *Client, comptime RequestType: type) !u64 {
-    while (true) {
-        const needs_sync = self.inbox.needsSync();
+    const needs_sync = RequestType.response_kind == .no_reply and self.inbox.needsSync();
+    const additional_entries: usize = 1 + @as(usize, @intFromBool(needs_sync));
+    try self.inbox.reserveRequestEntries(additional_entries);
 
-        // Reserve every Inbox entry this send may need before the sync request
-        // or application request can be written. This also preflights sequence
-        // exhaustion, so a barrier cannot be emitted without room for the send.
-        const additional_entries: usize = 1 + @as(usize, @intFromBool(needs_sync));
-        try self.inbox.reserveRequestEntries(additional_entries);
+    if (needs_sync) try self.queueSync();
 
-        if (needs_sync) try self.queueSync();
+    const inbox_kind: Inbox.RequestKind = switch (RequestType.response_kind) {
+        .no_reply => .no_reply,
+        .single => .single,
+        .multiple => .multiple,
+    };
 
-        const inbox_kind: Inbox.RequestKind = switch (RequestType.response_kind) {
-            .no_reply => .no_reply,
-            .single => .single,
-            .multiple => .multiple,
-        };
-
-        const sequence = self.inbox.registerRequestWithIdentity(
-            inbox_kind,
-            @typeName(RequestType),
-        ) catch |err| {
-            switch (err) {
-                error.SynchronizationPending, error.SynchronizationRequired => {
-                    try self.flush();
-                    while (self.inbox.synchronization_sequence != null) {
-                        try self.receive();
-                    }
-                    continue;
-                },
-                else => return err,
-            }
-        };
-
-        return sequence;
-    }
+    return self.inbox.registerRequestWithIdentity(
+        inbox_kind,
+        @typeName(RequestType),
+    );
 }
 
 fn queueSync(self: *Client) !void {
-    _ = try self.inbox.registerSync();
+    // A synchronization request is an ordinary single-reply request. Discard
+    // it immediately so Inbox drains its reply without a separate sync state.
+    try self.inbox.reserveRequestEntries(1);
+    try self.inbox.reserveDiscardCapacity(1);
+    const sequence = try self.inbox.registerRequest(.single);
+    try self.inbox.discard(sequence);
 
     var bytes: [4]u8 = undefined;
     var writer = Writer.fixed(&bytes);
@@ -622,7 +609,7 @@ fn registerClientTestRequest(
     return .{ .sequence = sequence, .cookie = cookie };
 }
 
-test "request registration reserves sync and application entries before queueing" {
+test "request registration reserves entries before queueing a discarded barrier" {
     var failing_allocator = std.testing.FailingAllocator.init(
         std.testing.allocator,
         .{ .fail_index = 0 },
@@ -630,15 +617,16 @@ test "request registration reserves sync and application entries before queueing
     var client = initTestClient(failing_allocator.allocator());
     defer deinitTestClient(&client);
 
-    client.inbox.requests_sent = 0xfffd;
-    client.inbox.sequence_anchor = 0;
+    client.inbox.last_sequence_sent = 0xfffd;
+    client.inbox.last_sequence_read = 0;
+    client.inbox.last_sequence_expected = 0;
 
     try std.testing.expectError(
         error.OutOfMemory,
-        client.registerRequest(TestSingleRequest),
+        client.registerRequest(xproto.MapWindow),
     );
-    try std.testing.expectEqual(@as(u64, 0xfffd), client.inbox.requests_sent);
-    try std.testing.expect(client.inbox.synchronization_sequence == null);
+    try std.testing.expectEqual(@as(u64, 0xfffd), client.inbox.last_sequence_sent);
+    try std.testing.expectEqual(@as(u64, 0), client.inbox.last_sequence_expected);
     try std.testing.expectEqual(@as(usize, 0), client.inbox.entries.count());
 }
 
@@ -685,18 +673,21 @@ test "outgoing request validation checks framing and negotiated limits" {
     );
 }
 
-test "no-reply and multiple waits request synchronization when needed" {
+test "no-reply and multiple waits need a later response reference" {
     var client = initTestClient(std.testing.allocator);
     defer deinitTestClient(&client);
 
-    try std.testing.expect(client.needsWaitSync(xproto.MapWindow));
-    try std.testing.expect(!client.needsWaitSync(TestSingleRequest));
-    try std.testing.expect(client.needsWaitSync(TestMultipleRequest));
+    const no_reply = try client.inbox.registerRequest(.no_reply);
+    try std.testing.expect(client.needsWaitSync(xproto.MapWindow, no_reply));
+    try std.testing.expect(!client.needsWaitSync(TestSingleRequest, no_reply));
 
-    const synchronization = try client.inbox.registerSync();
-    try std.testing.expectEqual(@as(u64, 1), synchronization);
-    try std.testing.expect(!client.needsWaitSync(xproto.MapWindow));
-    try std.testing.expect(!client.needsWaitSync(TestMultipleRequest));
+    _ = try client.inbox.registerRequest(.single);
+    try std.testing.expect(!client.needsWaitSync(xproto.MapWindow, no_reply));
+
+    const multiple = try client.inbox.registerRequest(.multiple);
+    try std.testing.expect(client.needsWaitSync(TestMultipleRequest, multiple));
+    _ = try client.inbox.registerRequest(.single);
+    try std.testing.expect(!client.needsWaitSync(TestMultipleRequest, multiple));
 }
 
 fn makeClientTestPacket(
@@ -1075,8 +1066,10 @@ test "Cookies encode the full request sequence" {
     var client = initTestClient(std.testing.allocator);
     defer deinitTestClient(&client);
 
-    client.inbox.requests_sent = 0x1_0000_0000;
-    client.inbox.sequence_anchor = client.inbox.requests_sent;
+    client.inbox.last_sequence_sent = 0x1_0000_0000;
+    client.inbox.last_sequence_read = client.inbox.last_sequence_sent;
+    client.inbox.last_sequence_expected = client.inbox.last_sequence_sent;
+    client.inbox.last_sequence_done = client.inbox.last_sequence_sent;
 
     const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
     const value: u128 = @backingInt(registration.cookie);
