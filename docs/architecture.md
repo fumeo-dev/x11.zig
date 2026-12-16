@@ -111,21 +111,22 @@ relates to `wait()`, unclaimed errors, and fire-and-forget requests.
 ## Cookie identity
 
 `Client.Cookie(RequestType)` is a typed, copyable opaque enum. Its current
-128-bit backing value contains a Client identity in the upper 64 bits and an
-unpredictable per-request token in the lower 64 bits. The Client maintains
-token-to-sequence and sequence-to-token maps. `Inbox` separately stores the
-full request sequence and the request type identity used to reject mismatched
-Cookies.
+128-bit backing value contains a Client identity in the upper 64 bits and the
+full request sequence in the lower 64 bits. The Client identity distinguishes
+connections within the process; it is not a secret or a security boundary.
+The sequence is resolved directly against the Inbox's sequence-keyed entries,
+so Cookies require no per-request random token or lookup maps. `Inbox` retains
+the request type identity used to reject mismatched Cookies.
 
 Copies of a Cookie share one request lifecycle. A Cookie from another Client,
 a Cookie of the wrong request type, or a Cookie whose request was consumed or
-discarded is rejected.
+discarded is rejected. Cookie values are opaque request handles, not
+unforgeable capabilities against other code running in the same process.
 
-This describes the implementation, not a claim that the two maps and
-per-request secure random token are the simplest possible design. Cookie
-identity, request retirement, unobserved requests, error delivery, and
-submission cost are linked design questions. Evaluate them together, preserve
-the validation guarantees that matter, and benchmark before optimizing.
+Cookie identity and request retirement are separate concerns. The sequence
+identifies a request; the Inbox entry's lifetime determines whether its Cookie
+is still active. Unobserved-request and error-delivery behavior remains tied to
+the explicit `wait()` and `discard()` lifecycle.
 
 ## Inbox and sequence tracking
 
