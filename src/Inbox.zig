@@ -652,6 +652,73 @@ test "response queue insertion cleans up on allocation failure" {
     );
 }
 
+test "event queue growth failure preserves queued events and cleans up incoming event" {
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .resize_fail_index = 0,
+    });
+    // Force growth to fall back from remap to a fresh allocation.
+    const allocator = failing_allocator.allocator();
+
+    var inbox = Inbox.init(allocator, .little);
+    defer inbox.deinit();
+
+    try inbox.events.ensureTotalCapacityPrecise(allocator, 4);
+
+    for (2..6) |event_type| {
+        const bytes = makeEvent(@intCast(event_type), 0, .little);
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+    }
+
+    // Allow the incoming packet allocation; fail the Deque buffer allocation.
+    failing_allocator.fail_index = failing_allocator.alloc_index + 1;
+
+    const incoming_bytes = makeEvent(6, 0, .little);
+    var incoming_reader = Reader.fixed(&incoming_bytes);
+    try std.testing.expectError(error.OutOfMemory, inbox.receive(&incoming_reader));
+
+    try std.testing.expectEqual(@as(usize, 4), inbox.events.len);
+    for (0..4) |index| {
+        const event = inbox.events.at(index);
+        try std.testing.expectEqual(@as(u8, @intCast(index + 2)), event.bytes[0] & 0x7f);
+    }
+}
+
+test "response queue growth failure preserves queued replies and cleans up incoming reply" {
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .resize_fail_index = 0,
+    });
+    // Force growth to fall back from remap to a fresh allocation.
+    const allocator = failing_allocator.allocator();
+
+    var inbox = Inbox.init(allocator, .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.multiple);
+    try inbox.entries.getPtr(sequence).?.responses.ensureTotalCapacityPrecise(allocator, 4);
+
+    for (1..5) |reply_number| {
+        var bytes = makeReply(@truncate(sequence), .little);
+        bytes[1] = @intCast(reply_number);
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+    }
+
+    // Allow the incoming packet allocation; fail the Deque buffer allocation.
+    failing_allocator.fail_index = failing_allocator.alloc_index + 1;
+
+    const incoming_bytes = makeReply(@truncate(sequence), .little);
+    var incoming_reader = Reader.fixed(&incoming_bytes);
+    try std.testing.expectError(error.OutOfMemory, inbox.receive(&incoming_reader));
+
+    const entry = inbox.entries.getPtr(sequence).?;
+    try std.testing.expectEqual(@as(usize, 4), entry.responses.len);
+    for (1..5) |reply_number| {
+        const packet = entry.responses.at(reply_number - 1);
+        try std.testing.expectEqual(@as(u8, @intCast(reply_number)), packet.bytes[1]);
+    }
+}
+
 test "reserveRequestEntries preflights sequence exhaustion" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
