@@ -47,22 +47,35 @@ through the flat `protocol.xproto` namespace, for example
 
 ## Opening a client
 
-`Client.open()` and `Client.openWithOptions()` open a `Connection`, perform the
-X11 setup handshake, require a successful setup status, and initialize the
-`Inbox` with the byte order selected by the client in `OpenOptions` (native
-byte order by default). The setup response is retained by the
-Client because it contains server information such as screens and resource ID
-allocation fields.
+`Client.open()` and `Client.openWithOptions()` are convenience APIs that open a
+`Connection`, perform the X11 setup handshake, and return an initialized Client
+only when the server reports success. They preserve the existing generic
+`HandshakeFailed` and `AuthenticationRequired` errors for non-success statuses.
+On success, the setup response is retained by the Client because it contains
+server information such as screens and resource ID allocation fields.
+
+Use `Client.openWithDiagnostics()` when the caller needs the server's setup
+failure reason or authentication data. It returns an owned `OpenResult`:
+
+- `.client` contains the initialized Client after a successful handshake.
+- `.handshake` contains the non-success `Handshake.Response`, including its
+  allocated `reason`; the transport has already been closed.
+
+`OpenResult.deinit()` releases whichever resource its active variant owns.
+Transport errors, I/O errors, and malformed setup responses remain ordinary
+errors from `openWithDiagnostics()` rather than being represented as handshake
+results. The options parameter retains the same byte-order and authorization
+inputs as `Client.openWithOptions()`.
 
 `Display` is an explicit endpoint value. Display-string parsing and Xauthority
 discovery are separate concerns and should not be inserted into
 `Connection.open()`.
 
 `Handshake.Response` intentionally remains a status-plus-optional-fields
-structure. The standalone handshake API must represent success, failure, and
-authentication-required outcomes. `Client.open()` only returns on success,
-but uses the same public response representation. Do not replace this with a
-second public result model merely to avoid optional-field access.
+structure and is reused directly by `OpenResult`; no parallel diagnostic
+structure is introduced. The standalone `Handshake.perform()` API remains
+independently usable and continues to represent success, failure, and
+authentication-required outcomes.
 
 ## Request declaration contract
 
