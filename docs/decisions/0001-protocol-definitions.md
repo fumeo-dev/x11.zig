@@ -1,6 +1,6 @@
 # ADR 0001: Protocol definition strategy
 
-- Status: Accepted strategy; generator prototype remains follow-up work.
+- Status: Accepted; restricted generator prototype implemented.
 - Issue: [#40](https://github.com/fumeo-dev/x11.zig/issues/40)
 - Date: 2026-12-20
 
@@ -94,8 +94,13 @@ without changing that runtime model.
 
 ## Prototype and acceptance plan
 
-The strategy is accepted, but issue #40 remains open until a small generator
-prototype demonstrates that the boundary works. The prototype must:
+The strategy is accepted. The restricted prototype in `tools/protocolgen`
+demonstrates the generator boundary for a representative core protocol slice.
+It intentionally does not attempt broad protocol coverage; unsupported XML
+constructs fail explicitly. Its scope and regeneration workflow are documented
+in `tools/protocolgen/README.md`.
+
+The prototype's checked-in output demonstrates:
 
 - pin and record an exact upstream XML revision and license/provenance;
 - generate checked-in Zig for at least one request/reply pair and one event;
@@ -108,6 +113,22 @@ prototype demonstrates that the boundary works. The prototype must:
 - leave the existing handwritten public API and `protocol.xproto` exports
   intact while demonstrating how a handwritten declaration can wrap or
   re-export generated mechanics.
+
+The input is a wire-definition excerpt from upstream `src/xproto.xml` at
+xcbproto commit `c70aba5cc6ae87757111dac737fc814b3605f0d4` (upstream Git blob
+`15476afa55072c317af129f37e2617d80805630f`). The excerpt retains the original
+XML copyright/license notice, and the upstream `COPYING` file is vendored at
+`tools/protocolgen/vendor/COPYING` (blob
+`54bfbe5b02074d0c276959c9140072ccba0dc670`). The pinned input is checked in,
+so generation and tests are offline.
+
+The generated `QueryTree` request/reply covers its fixed request, 32-byte
+reply prefix, and counted `WINDOW` list; generated `Expose` covers the fixed
+event packet. Their request/reply/event fixtures exercise both byte orders.
+The generator is a Python 3 standard-library maintainer tool. It writes
+`src/protocol/generated/xproto.zig`; that module is included in test discovery
+but is not exported into the flat public `protocol.xproto` namespace. CI
+checks deterministic output and runs parser tests for unsupported constructs.
 
 The extension request contract and BIG-REQUESTS boundary are defined in
 [ADR 0002](0002-extension-protocol.md). The generator must preserve that

@@ -356,29 +356,25 @@ server continued a multiple-response stream after its declared terminal reply.
 
 ## Current protocol scope
 
-The current core protocol surface is intentionally small: five requests
-(`GetInputFocus`, `GetGeometry`, `MapWindow`, `CreateWindow`, and
-`ChangeWindowAttributes`) and two event decoders (`Expose` and `KeyPress`).
-`CreateWindow` and `ChangeWindowAttributes` expose the same typed
-`WindowAttributes` value-list, covering all 15 core window attribute fields.
+The core namespace currently contains six requests (`GetInputFocus`,
+`GetGeometry`, `MapWindow`, `CreateWindow`, `ChangeWindowAttributes`, and
+`QueryExtension`) and two core event decoders (`Expose` and `KeyPress`). The
+two window-attribute requests share the typed `WindowAttributes` value-list
+encoder.
+
+The generic negotiated-extension path is implemented: callers discover an
+extension per Client and submit typed extension-owned packets through
+`Client.sendExtension()`. Concrete extension-specific request and event
+modules are not yet included and can be added incrementally.
 
 The library does not yet provide display-string parsing, automatic Xauthority
-discovery, non-blocking event polling, resource ID allocation, broad core
-protocol coverage, extension request dispatch, or BIG-REQUESTS negotiation.
-These are missing capabilities, not reasons to blur the existing module
-boundaries.
+discovery, non-blocking event polling, resource ID allocation, broad core or
+extension protocol coverage, or BIG-REQUESTS framing. These remain separate
+capabilities and do not change the existing module boundaries.
 
-## Design questions under review
+## Remaining roadmap
 
-The following concerns are linked and should be designed together:
-
-- Cookie identity, request retirement, unobserved requests, and delivery of
-  unclaimed X11 errors.
-- Packet allocation limits and public error behavior.
-- Core versus extension request dispatch, BIG-REQUESTS, protocol generation,
-  and reusable value-list encoding.
-- Display discovery and authorization, resource ID allocation, and
-  non-blocking event-loop integration.
-
-The related GitHub issues are the current discussion records. An issue is a
-proposal until a design is explicitly accepted and implemented.
+Display discovery and Xauthority, resource-ID allocation, non-blocking
+request/event polling, and typed core error/modifier representations remain
+tracked follow-ups. Protocol coverage should expand incrementally from the
+pinned XML source and handwritten adapters.

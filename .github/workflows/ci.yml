@@ -94,3 +94,24 @@ jobs:
 
           test -S /tmp/.X11-unix/X99
           zig build integration
+
+  protocol-generator:
+    name: Protocol generator
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check generated Zig output
+        run: python3 tools/protocolgen/generate.py --check
+
+      - name: Test generator
+        run: python3 -m unittest discover -s tools/protocolgen -p 'test_*.py' -v

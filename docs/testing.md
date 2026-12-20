@@ -60,6 +60,9 @@ The core unit suite exercises:
   and absent replies, both byte orders, malformed replies, prefetch/cache
   resolution, foreign metadata rejection, negotiated-opcode submission,
   GenericEvent identification, and outgoing request-size checks.
+- The pinned XML protocol generator: deterministic output, checked-in output
+  freshness, supported request/reply/list/event constructs, and explicit
+  rejection of unsupported declarations.
 
 `Connection` and `Display` have comparatively little or no module-local unit
 test coverage. That is a gap to address with deterministic I/O fixtures where
@@ -130,3 +133,18 @@ for every declaration:
    encoder output at runtime.
 8. For a regression, add the smallest test that would have failed before the
    fix.
+
+## Protocol generator validation
+
+The maintainer-only generator uses Python 3's standard library and has no
+runtime or normal-build dependency. Run its checks from the repository root:
+
+```sh
+python3 tools/protocolgen/generate.py --check
+python3 -m unittest discover -s tools/protocolgen -p 'test_*.py' -v
+```
+
+The generator input is a pinned, checked-in excerpt of upstream xcbproto XML.
+The generated Zig declarations are compiled and their byte-order fixtures run
+as part of `zig build test`. Regeneration is explicit; the build does not
+rewrite generated files.
