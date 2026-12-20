@@ -49,6 +49,20 @@ jobs:
       - name: Build examples
         run: zig build examples
 
+  benchmark:
+    name: Benchmark build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Compile benchmark
+        run: zig build bench-build -Doptimize=ReleaseFast
+
   integration:
     name: X11 Integration
     runs-on: ubuntu-latest
