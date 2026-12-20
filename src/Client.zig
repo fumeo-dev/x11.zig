@@ -21,6 +21,12 @@ const Writer = Io.Writer;
 
 var next_client_id: std.atomic.Value(u64) = .init(1);
 
+const Lifecycle = union(enum) {
+    ready,
+    failed: anyerror,
+    closed,
+};
+
 /// A request-specific, copyable handle to one request sent by a Client.
 ///
 /// The upper 64 bits identify the originating Client and the lower 64 bits
@@ -76,8 +82,7 @@ byte_order: Endian,
 connection: Connection,
 setup: Handshake.Response,
 inbox: Inbox,
-failure: ?anyerror = null,
-closed: bool = false,
+lifecycle: Lifecycle = .ready,
 
 /// Opens and initializes an X11 client session using native byte order.
 pub fn open(allocator: Allocator, io: Io, display: Display) !Client {
@@ -176,11 +181,25 @@ fn ensureHandshakeSuccess(status: Handshake.Response.Status) error{ HandshakeFai
 ///
 /// Closing is idempotent. Outstanding Cookies become invalid.
 pub fn close(self: *Client) void {
-    if (self.closed) return;
-    self.closed = true;
+    if (!self.transitionToClosed()) return;
 
     self.deinitOwnedState();
     self.connection.close();
+}
+
+fn transitionToClosed(self: *Client) bool {
+    switch (self.lifecycle) {
+        .closed => return false,
+        .ready, .failed => self.lifecycle = .closed,
+    }
+    return true;
+}
+
+fn fail(self: *Client, err: anyerror) void {
+    switch (self.lifecycle) {
+        .ready => self.lifecycle = .{ .failed = err },
+        .failed, .closed => {},
+    }
 }
 
 /// Releases Client-owned state without closing the transport.
@@ -220,7 +239,7 @@ pub fn flush(self: *Client) !void {
     try self.checkReady();
 
     self.connection.writer().flush() catch |err| {
-        self.failure = err;
+        self.fail(err);
         return err;
     };
 }
@@ -297,7 +316,7 @@ pub fn wait(self: *Client, cookie: anytype) !responseOf(@TypeOf(cookie)) {
                             if (RequestType.isFinalReply(reply)) {
                                 self.inbox.markFinal(sequence) catch |err| {
                                     if (err == error.RepliesAfterFinalReply) {
-                                        self.failure = err;
+                                        self.fail(err);
                                     }
                                     return err;
                                 };
@@ -468,7 +487,7 @@ fn queueSync(self: *Client) !void {
     var bytes: [4]u8 = undefined;
     var writer = Writer.fixed(&bytes);
     xproto.GetInputFocus.encode(.{}, &writer, self.byte_order) catch |err| {
-        self.failure = err;
+        self.fail(err);
         return err;
     };
 
@@ -477,21 +496,24 @@ fn queueSync(self: *Client) !void {
 
 fn writeBytes(self: *Client, bytes: []const u8) !void {
     self.connection.writer().writeAll(bytes) catch |err| {
-        self.failure = err;
+        self.fail(err);
         return err;
     };
 }
 
 fn receive(self: *Client) !void {
     self.inbox.receive(self.connection.reader()) catch |err| {
-        self.failure = err;
+        self.fail(err);
         return err;
     };
 }
 
 fn checkReady(self: *const Client) !void {
-    if (self.closed) return error.ClientClosed;
-    if (self.failure) |err| return err;
+    switch (self.lifecycle) {
+        .ready => {},
+        .failed => |err| return err,
+        .closed => return error.ClientClosed,
+    }
 }
 
 fn deinitReply(
@@ -614,6 +636,37 @@ const TestMalformedReplyRequest = struct {
         return error.InvalidPacket;
     }
 };
+
+fn initTestConnection(allocator: Allocator) !struct {
+    connection: Connection,
+    peer: Io.net.Socket,
+} {
+    const listen_address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_address.listen(std.testing.io, .{});
+    defer server.deinit(std.testing.io);
+
+    const client_stream = try server.socket.address.connect(std.testing.io, .{ .mode = .stream });
+    errdefer client_stream.close(std.testing.io);
+    const peer_stream = try server.accept(std.testing.io);
+    errdefer peer_stream.close(std.testing.io);
+
+    const reader_buffer = try allocator.alloc(u8, 4096);
+    errdefer allocator.free(reader_buffer);
+    const writer_buffer = try allocator.alloc(u8, 4096);
+    errdefer allocator.free(writer_buffer);
+
+    return .{
+        .connection = .{
+            .allocator = allocator,
+            .io = std.testing.io,
+            .reader_buffer = reader_buffer,
+            .writer_buffer = writer_buffer,
+            .stream_reader = client_stream.reader(std.testing.io, reader_buffer),
+            .stream_writer = client_stream.writer(std.testing.io, writer_buffer),
+        },
+        .peer = peer_stream.socket,
+    };
+}
 
 fn initTestClient(allocator: Allocator) Client {
     return .{
@@ -860,6 +913,7 @@ test "decoder OutOfMemory preserves the packet for retry" {
     client.allocator = failing_allocator.allocator();
 
     try std.testing.expectError(error.OutOfMemory, client.wait(cookie));
+    try client.checkReady();
 
     client.allocator = std.testing.allocator;
     var response = try client.wait(cookie);
@@ -1034,17 +1088,49 @@ test "Client wait returns decoded X11 errors" {
 
     try std.testing.expect(std.meta.activeTag(response.result) == .x11_error);
     try std.testing.expectEqual(@as(u8, 3), response.result.x11_error.code);
+    try client.checkReady();
 }
 
 test "Client retains its first fatal failure" {
     var client = initTestClient(std.testing.allocator);
     defer deinitTestClient(&client);
 
-    client.failure = error.ConnectionLost;
+    client.fail(error.ConnectionLost);
+    client.fail(error.SecondFailure);
+
+    switch (client.lifecycle) {
+        .failed => |err| try std.testing.expect(err == error.ConnectionLost),
+        else => return error.ExpectedFailedClient,
+    }
 
     try std.testing.expectError(error.ConnectionLost, client.checkReady());
     try std.testing.expectError(error.ConnectionLost, client.flush());
     try std.testing.expectError(error.ConnectionLost, client.waitEvent());
+}
+
+test "failed Client close releases resources and is idempotent" {
+    var pair = try initTestConnection(std.testing.allocator);
+    defer pair.peer.close(std.testing.io);
+
+    var client = initTestClient(std.testing.allocator);
+    client.connection = pair.connection;
+    defer client.close();
+
+    client.setup.reason = try std.testing.allocator.dupe(u8, "setup diagnostic");
+    const event_bytes = makeClientTestPacket(2, 0, 0);
+    var reader = Io.Reader.fixed(&event_bytes);
+    try client.inbox.receive(&reader);
+
+    client.fail(error.ConnectionLost);
+    client.close();
+    try std.testing.expectError(error.ClientClosed, client.checkReady());
+    client.close();
+
+    const peer_stream = Io.net.Stream{ .socket = pair.peer };
+    var peer_buffer: [1]u8 = undefined;
+    var peer_reader = peer_stream.reader(std.testing.io, &peer_buffer);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectError(error.EndOfStream, peer_reader.interface.readSliceAll(&byte));
 }
 
 test "multiple-response requests terminate on an X11 error" {
