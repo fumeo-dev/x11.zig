@@ -109,5 +109,9 @@ prototype demonstrates that the boundary works. The prototype must:
   intact while demonstrating how a handwritten declaration can wrap or
   re-export generated mechanics.
 
-The prototype should inform the related decisions in #38 (runtime extension
-opcodes and BIG-REQUESTS) and #39 (value-list encoding). Those issues should
+The extension request contract and BIG-REQUESTS boundary are defined in
+[ADR 0002](0002-extension-protocol.md). The generator must preserve that
+separation: core requests retain their static opcode and encoder contract,
+while extension declarations receive the negotiated major opcode at encoding
+time. Coordinate #39 (the value-list encoder) with this generated declaration
+model rather than introducing a competing protocol-description abstraction.

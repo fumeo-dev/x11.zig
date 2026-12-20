@@ -78,6 +78,8 @@ its recorded byte order, then deinitialize the event when finished.
 
 - [Protocol definition strategy](docs/decisions/0001-protocol-definitions.md):
   the selected source-of-truth and generation model for protocol declarations.
+- [Extension protocol architecture](docs/decisions/0002-extension-protocol.md):
+  extension discovery, typed requests, event/error decoding, and BIG-REQUESTS scope.
 - [Architecture](docs/architecture.md): module responsibilities, request
   lifecycle, sequence tracking, and ownership invariants.
 - [Testing](docs/testing.md): test discovery, unit and integration checks,
