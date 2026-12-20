@@ -76,6 +76,8 @@ its recorded byte order, then deinitialize the event when finished.
 
 ## Documentation
 
+- [Protocol definition strategy](docs/decisions/0001-protocol-definitions.md):
+  the selected source-of-truth and generation model for protocol declarations.
 - [Architecture](docs/architecture.md): module responsibilities, request
   lifecycle, sequence tracking, and ownership invariants.
 - [Testing](docs/testing.md): test discovery, unit and integration checks,
