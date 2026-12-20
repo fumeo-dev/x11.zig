@@ -54,6 +54,8 @@ The core unit suite exercises:
 - `Handshake`: setup request encoding and setup response parsing.
 - `protocol`: shared responses, request-contract checks, and X11 error decoding.
 - Core request/event declarations: byte encoding and typed decoding.
+- `ValueList` and window-attribute requests: mask construction, omitted fields,
+  explicit zero values, typed value ordering, and both byte orders.
 
 `Connection` and `Display` have comparatively little or no module-local unit
 test coverage. That is a gap to address with deterministic I/O fixtures where

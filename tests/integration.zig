@@ -45,7 +45,9 @@ pub fn main(init: std.process.Init) !void {
         .parent = root,
         .width = 64,
         .height = 48,
-        .event_mask = x11.protocol.xproto.CreateWindow.exposure_mask,
+        .attributes = .{
+            .event_mask = x11.protocol.xproto.CreateWindow.exposure_mask,
+        },
     });
     var created = try client.wait(create_cookie);
     defer created.deinit();

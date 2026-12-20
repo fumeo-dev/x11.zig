@@ -3,15 +3,27 @@
 //! Requests, events, reusable types, and XID types are intentionally exposed
 //! from this single namespace.
 
-pub const Window = @import("xproto/types.zig").Window;
-pub const Drawable = @import("xproto/types.zig").Drawable;
-pub const Pixmap = @import("xproto/types.zig").Pixmap;
-pub const Rectangle = @import("xproto/types.zig").Rectangle;
+const types = @import("xproto/types.zig");
+
+pub const Window = types.Window;
+pub const Drawable = types.Drawable;
+pub const Pixmap = types.Pixmap;
+pub const Pixel = types.Pixel;
+pub const Colormap = types.Colormap;
+pub const Cursor = types.Cursor;
+pub const EventMask = types.EventMask;
+pub const DeviceEventMask = types.DeviceEventMask;
+pub const BitGravity = types.BitGravity;
+pub const WindowGravity = types.WindowGravity;
+pub const BackingStore = types.BackingStore;
+pub const Rectangle = types.Rectangle;
+pub const WindowAttributes = @import("xproto/WindowAttributes.zig").WindowAttributes;
 
 pub const GetInputFocus = @import("xproto/requests/GetInputFocus.zig").GetInputFocus;
 pub const GetGeometry = @import("xproto/requests/GetGeometry.zig").GetGeometry;
 pub const MapWindow = @import("xproto/requests/MapWindow.zig").MapWindow;
 pub const CreateWindow = @import("xproto/requests/CreateWindow.zig").CreateWindow;
+pub const ChangeWindowAttributes = @import("xproto/requests/ChangeWindowAttributes.zig").ChangeWindowAttributes;
 
 pub const Expose = @import("xproto/events/Expose.zig").Expose;
 pub const KeyPress = @import("xproto/events/KeyPress.zig").KeyPress;

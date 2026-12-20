@@ -92,6 +92,26 @@ A request declaration supplies compile-time metadata and wire operations:
 compile time. `protocol.ResponseFor(Request)` specializes the response type,
 so callers do not need to name the reply type when waiting on a Cookie.
 
+## Value-mask and value-list encoding
+
+X11 requests that accept a `BITMASK` followed by `LISTofVALUE` encode one
+32-bit value for each set mask bit, in ascending bit order. The
+`ValueList.Encoder` specializes this operation from a compile-time
+field descriptor list and a typed struct. It verifies that descriptor bits
+are strictly increasing, field names exist and are unique, and every typed
+field is described exactly once. Values may be optional integers or enums up
+to 32 bits (including signed protocol fields), or booleans. `null` omits a
+field; signed values preserve their low-order wire bits. No runtime reflection
+or allocation is required.
+
+`protocol.xproto.WindowAttributes` gives the 15 core window attributes their
+protocol-specific field types and mask positions. A `null` field is omitted;
+an explicitly supplied zero or `false` still sets its mask bit and contributes
+a value word. `CreateWindow` and `ChangeWindowAttributes` share this same
+encoder and attribute declaration. This helper owns only mask construction
+and ordered serialization; request declarations continue to own their packet
+headers and request-specific length fields.
+
 ## Request lifecycle
 
 The public request path is:
@@ -304,11 +324,11 @@ server continued a multiple-response stream after its declared terminal reply.
 
 ## Current protocol scope
 
-The current core protocol surface is intentionally small: four requests
-(`GetInputFocus`, `GetGeometry`, `MapWindow`, and `CreateWindow`) and two event
-decoders (`Expose` and `KeyPress`). `CreateWindow` currently exposes the
-attribute value-list used by the integration scenario, not the complete
-X11 window attribute set.
+The current core protocol surface is intentionally small: five requests
+(`GetInputFocus`, `GetGeometry`, `MapWindow`, `CreateWindow`, and
+`ChangeWindowAttributes`) and two event decoders (`Expose` and `KeyPress`).
+`CreateWindow` and `ChangeWindowAttributes` expose the same typed
+`WindowAttributes` value-list, covering all 15 core window attribute fields.
 
 The library does not yet provide display-string parsing, automatic Xauthority
 discovery, non-blocking event polling, resource ID allocation, broad core
