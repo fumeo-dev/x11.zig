@@ -50,6 +50,29 @@ pub fn build(b: *std.Build) void {
     const integration_step = b.step("integration", "Run X11 server integration checks");
     integration_step.dependOn(&run_integration.step);
 
+    const benchmark = b.addExecutable(.{
+        .name = "request_submission",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/request_submission.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    benchmark.root_module.addImport("x11", x11);
+
+    const benchmark_build_step = b.step(
+        "bench-build",
+        "Build the request-submission benchmark",
+    );
+    benchmark_build_step.dependOn(&benchmark.step);
+
+    const run_benchmark = b.addRunArtifact(benchmark);
+    const benchmark_step = b.step(
+        "bench",
+        "Run the X11 request-submission benchmark",
+    );
+    benchmark_step.dependOn(&run_benchmark.step);
+
     for (examples) |example| {
         const executable = addExample(b, x11, target, optimize, example);
 
