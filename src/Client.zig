@@ -64,6 +64,10 @@ pub const OpenOptions = struct {
     authorization_protocol_name: []const u8 = "",
     /// Data associated with the selected authorization protocol.
     authorization_protocol_data: []const u8 = "",
+    /// Maximum complete server packet size in bytes, including its 32-byte header.
+    /// Defaults to 64 MiB, enough for a raw 3840x2160 32-bit pixel payload.
+    /// Raise it when larger legitimate replies are required.
+    max_packet_size: usize = Inbox.default_max_packet_size,
 };
 
 allocator: Allocator,
@@ -113,6 +117,7 @@ pub fn openWithDiagnostics(
     display: Display,
     options: OpenOptions,
 ) !OpenResult {
+    try validateOpenOptions(options);
     const client_id = try newClientId();
 
     var connection = try Connection.open(allocator, io, display);
@@ -136,7 +141,11 @@ pub fn openWithDiagnostics(
                 .byte_order = options.byte_order,
                 .connection = connection,
                 .setup = setup,
-                .inbox = Inbox.init(allocator, options.byte_order),
+                .inbox = Inbox.initWithMaxPacketSize(
+                    allocator,
+                    options.byte_order,
+                    options.max_packet_size,
+                ),
             },
         },
         .failed, .authenticate => {
@@ -144,6 +153,10 @@ pub fn openWithDiagnostics(
             return handshakeOpenResult(setup);
         },
     }
+}
+
+fn validateOpenOptions(options: OpenOptions) error{InvalidMaxPacketSize}!void {
+    if (options.max_packet_size < 32) return error.InvalidMaxPacketSize;
 }
 
 fn handshakeOpenResult(response: Handshake.Response) OpenResult {
@@ -631,6 +644,16 @@ fn registerClientTestRequest(
     const sequence = try client.inbox.registerRequestWithIdentity(kind, @typeName(RequestType));
     const cookie = makeCookie(RequestType, client.client_id, sequence);
     return .{ .sequence = sequence, .cookie = cookie };
+}
+
+test "OpenOptions reject packet limits smaller than a fixed header" {
+    const defaults = OpenOptions{};
+    try std.testing.expectError(
+        error.InvalidMaxPacketSize,
+        validateOpenOptions(.{ .max_packet_size = 31 }),
+    );
+    try validateOpenOptions(.{ .max_packet_size = 32 });
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), defaults.max_packet_size);
 }
 
 test "diagnostic open result preserves a failed setup response" {

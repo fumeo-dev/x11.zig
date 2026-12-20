@@ -47,8 +47,9 @@ The core unit suite exercises:
   handshake error mapping.
 - `Inbox`: packet framing, sequence reconstruction, synchronization, reply
   routing, event and response FIFO wraparound/growth, ownership transfer,
-  allocation-failure cleanup during queue growth, and discarded-request
-  retirement.
+  allocation-failure cleanup during queue growth, discarded-request
+  retirement, and configured packet-size boundaries for replies and
+  GenericEvents in both byte orders.
 - `Handshake`: setup request encoding and setup response parsing.
 - `protocol`: shared responses, request-contract checks, and X11 error decoding.
 - Core request/event declarations: byte encoding and typed decoding.
