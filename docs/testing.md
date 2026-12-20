@@ -43,7 +43,8 @@ revision; do not treat a historical count as a guarantee for later changes.
 The core unit suite exercises:
 
 - `Client`: typed Cookies, request submission, waits, errors, ownership, and
-  client-side lifecycle transitions.
+  client-side lifecycle transitions, diagnostic setup results, and legacy
+  handshake error mapping.
 - `Inbox`: packet framing, sequence reconstruction, synchronization, reply
   routing, event and response FIFO wraparound/growth, ownership transfer,
   allocation-failure cleanup during queue growth, and discarded-request

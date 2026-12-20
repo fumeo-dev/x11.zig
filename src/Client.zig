@@ -39,6 +39,23 @@ pub fn Cookie(comptime RequestType: type) type {
 /// An owned raw event packet transferred from the Client to its caller.
 pub const Event = Inbox.Event;
 
+/// The result of opening a Client while retaining a non-success setup response.
+///
+/// The `.client` variant owns an initialized Client. The `.handshake` variant
+/// owns the server's failed or authentication-required Handshake.Response.
+pub const OpenResult = union(enum) {
+    client: Client,
+    handshake: Handshake.Response,
+
+    /// Releases the resource owned by the active result variant.
+    pub fn deinit(self: *OpenResult) void {
+        switch (self.*) {
+            .client => |*client| client.close(),
+            .handshake => |*response| response.deinit(),
+        }
+    }
+};
+
 /// Options used when opening a Client.
 pub const OpenOptions = struct {
     /// Byte order used by the X11 connection and all subsequent requests.
@@ -70,12 +87,38 @@ pub fn openWithOptions(
     display: Display,
     options: OpenOptions,
 ) !Client {
+    var result = try openWithDiagnostics(allocator, io, display, options);
+
+    switch (result) {
+        .client => |*client| return client.*,
+        .handshake => |*response| {
+            const status = response.status;
+            response.deinit();
+            try ensureHandshakeSuccess(status);
+            unreachable;
+        },
+    }
+}
+
+/// Opens a Client and preserves a valid non-success setup response.
+///
+/// On success, `.client` owns the initialized Client. If the server returns
+/// `.failed` or `.authenticate`, `.handshake` owns that response, including
+/// its allocated `reason`; the transport is closed before the result returns.
+/// Transport, I/O, and malformed-response failures remain ordinary errors.
+/// Call `OpenResult.deinit()` exactly once to release the active result.
+pub fn openWithDiagnostics(
+    allocator: Allocator,
+    io: Io,
+    display: Display,
+    options: OpenOptions,
+) !OpenResult {
     const client_id = try newClientId();
 
     var connection = try Connection.open(allocator, io, display);
     errdefer connection.close();
 
-    var setup = try Handshake.perform(
+    const setup = try Handshake.perform(
         allocator,
         .{
             .byte_order = options.byte_order,
@@ -84,22 +127,36 @@ pub fn openWithOptions(
         },
         &connection,
     );
-    errdefer setup.deinit();
 
     switch (setup.status) {
+        .success => return .{
+            .client = .{
+                .allocator = allocator,
+                .client_id = client_id,
+                .byte_order = options.byte_order,
+                .connection = connection,
+                .setup = setup,
+                .inbox = Inbox.init(allocator, options.byte_order),
+            },
+        },
+        .failed, .authenticate => {
+            connection.close();
+            return handshakeOpenResult(setup);
+        },
+    }
+}
+
+fn handshakeOpenResult(response: Handshake.Response) OpenResult {
+    std.debug.assert(response.status != .success);
+    return .{ .handshake = response };
+}
+
+fn ensureHandshakeSuccess(status: Handshake.Response.Status) error{ HandshakeFailed, AuthenticationRequired }!void {
+    switch (status) {
         .success => {},
         .failed => return error.HandshakeFailed,
         .authenticate => return error.AuthenticationRequired,
     }
-
-    return .{
-        .allocator = allocator,
-        .client_id = client_id,
-        .byte_order = options.byte_order,
-        .connection = connection,
-        .setup = setup,
-        .inbox = Inbox.init(allocator, options.byte_order),
-    };
 }
 
 /// Closes the client session and releases all resources it owns.
@@ -574,6 +631,54 @@ fn registerClientTestRequest(
     const sequence = try client.inbox.registerRequestWithIdentity(kind, @typeName(RequestType));
     const cookie = makeCookie(RequestType, client.client_id, sequence);
     return .{ .sequence = sequence, .cookie = cookie };
+}
+
+test "diagnostic open result preserves a failed setup response" {
+    var result = handshakeOpenResult(.{
+        .allocator = std.testing.allocator,
+        .status = .failed,
+        .protocol_major = 11,
+        .protocol_minor = 0,
+        .reason = try std.testing.allocator.dupe(u8, "denied"),
+    });
+    defer result.deinit();
+
+    switch (result) {
+        .client => return error.ExpectedHandshakeResponse,
+        .handshake => |*response| {
+            try std.testing.expectEqual(Handshake.Response.Status.failed, response.status);
+            try std.testing.expectEqualSlices(u8, "denied", response.reason.?);
+        },
+    }
+}
+
+test "diagnostic open result preserves an authentication-required response" {
+    var result = handshakeOpenResult(.{
+        .allocator = std.testing.allocator,
+        .status = .authenticate,
+        .reason = try std.testing.allocator.dupe(u8, "need auth!"),
+    });
+    defer result.deinit();
+
+    switch (result) {
+        .client => return error.ExpectedHandshakeResponse,
+        .handshake => |*response| {
+            try std.testing.expectEqual(Handshake.Response.Status.authenticate, response.status);
+            try std.testing.expectEqualSlices(u8, "need auth!", response.reason.?);
+        },
+    }
+}
+
+test "legacy Client open errors remain specific to setup status" {
+    try std.testing.expectError(
+        error.HandshakeFailed,
+        ensureHandshakeSuccess(.failed),
+    );
+    try std.testing.expectError(
+        error.AuthenticationRequired,
+        ensureHandshakeSuccess(.authenticate),
+    );
+    try ensureHandshakeSuccess(.success);
 }
 
 test "request registration reserves entries before queueing a discarded barrier" {
