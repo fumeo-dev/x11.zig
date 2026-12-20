@@ -32,12 +32,8 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidRootGeometry;
     }
 
-    // Allocate the first resource ID available to this client.
-    const resource_base = client.setup.resource_id_base orelse return error.MissingResourceIdBase;
-    const resource_mask = client.setup.resource_id_mask orelse return error.MissingResourceIdMask;
-    if (resource_mask == 0) return error.NoResourceIds;
-    const resource_bit = resource_mask & (~resource_mask + 1);
-    const window = resource_base | resource_bit;
+    // Resource IDs share one Client-owned sequence across all resource types.
+    const window = try client.allocateResourceId();
 
     // Create an unmapped window and select Exposure events on it.
     const create_cookie = try client.send(x11.protocol.xproto.CreateWindow{

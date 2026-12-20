@@ -19,6 +19,38 @@ const Endian = std.builtin.Endian;
 const Io = std.Io;
 const Writer = Io.Writer;
 
+/// Allocates resource IDs from the range assigned to one X11 client.
+///
+/// The server's resource-id-mask is a contiguous run of bits. The base itself
+/// is a valid ID; subsequent IDs advance by the mask's least significant bit.
+const ResourceIdAllocator = struct {
+    next_id: ?u32,
+    max_id: u32,
+    increment: u32,
+
+    fn init(base: u32, mask: u32) ResourceIdAllocator {
+        const increment = if (mask == 0) 0 else mask & (~mask + 1);
+        return .{
+            .next_id = if (mask == 0) null else base,
+            .max_id = base | mask,
+            .increment = increment,
+        };
+    }
+
+    fn allocate(self: *ResourceIdAllocator) error{ResourceIdsExhausted}!u32 {
+        const id = self.next_id orelse return error.ResourceIdsExhausted;
+
+        // The empty subset is valid, so the base itself is the first ID.
+        // Mark exhaustion before incrementing the final value.
+        if (id == self.max_id) {
+            self.next_id = null;
+        } else {
+            self.next_id = id + self.increment;
+        }
+        return id;
+    }
+};
+
 var next_client_id: std.atomic.Value(u64) = .init(1);
 
 const Lifecycle = union(enum) {
@@ -184,6 +216,7 @@ allocator: Allocator,
 client_id: u64,
 byte_order: Endian,
 connection: Connection,
+resource_ids: ResourceIdAllocator,
 setup: Handshake.Response,
 inbox: Inbox,
 extension_lookups: std.ArrayList(ExtensionLookupEntry) = .empty,
@@ -250,6 +283,10 @@ pub fn openWithDiagnostics(
                 .client_id = client_id,
                 .byte_order = options.byte_order,
                 .connection = connection,
+                .resource_ids = ResourceIdAllocator.init(
+                    setup.resource_id_base orelse unreachable,
+                    setup.resource_id_mask orelse unreachable,
+                ),
                 .setup = setup,
                 .inbox = Inbox.initWithMaxPacketSize(
                     allocator,
@@ -315,6 +352,16 @@ fn deinitOwnedState(self: *Client) void {
     self.inbox.deinit();
     self.extension_lookups.deinit(self.allocator);
     self.setup.deinit();
+}
+
+/// Allocates the next unique resource ID assigned to this Client.
+///
+/// The same sequence is shared by all resource types. IDs are not reused
+/// after allocation, even when the corresponding server resource is freed.
+/// Returns `error.ResourceIdsExhausted` when the assigned range is consumed.
+pub fn allocateResourceId(self: *Client) !u32 {
+    try self.checkReady();
+    return self.resource_ids.allocate();
 }
 
 /// Encodes and queues a request, returning its typed Cookie.
@@ -938,9 +985,38 @@ fn initTestClient(allocator: Allocator) Client {
             .allocator = allocator,
             .status = .success,
             .maximum_request_length = std.math.maxInt(u16),
+            .resource_id_base = 0x1000,
+            .resource_id_mask = 0x0000000c,
         },
         .inbox = Inbox.init(allocator, .little),
+        .resource_ids = ResourceIdAllocator.init(0x1000, 0x0000000c),
     };
+}
+
+test "Client allocates unique resource IDs until its assigned range is exhausted" {
+    var client = initTestClient(std.testing.allocator);
+    defer deinitTestClient(&client);
+
+    try std.testing.expectEqual(@as(u32, 0x1000), try client.allocateResourceId());
+    try std.testing.expectEqual(@as(u32, 0x1004), try client.allocateResourceId());
+    try std.testing.expectEqual(@as(u32, 0x1008), try client.allocateResourceId());
+    try std.testing.expectEqual(@as(u32, 0x100c), try client.allocateResourceId());
+    try std.testing.expectError(error.ResourceIdsExhausted, client.allocateResourceId());
+    try std.testing.expectError(error.ResourceIdsExhausted, client.allocateResourceId());
+}
+
+test "resource ID allocator advances through an unshifted mask" {
+    var resource_ids = ResourceIdAllocator.init(0x20000000, 0x00000003);
+    try std.testing.expectEqual(@as(u32, 0x20000000), try resource_ids.allocate());
+    try std.testing.expectEqual(@as(u32, 0x20000001), try resource_ids.allocate());
+    try std.testing.expectEqual(@as(u32, 0x20000002), try resource_ids.allocate());
+    try std.testing.expectEqual(@as(u32, 0x20000003), try resource_ids.allocate());
+    try std.testing.expectError(error.ResourceIdsExhausted, resource_ids.allocate());
+}
+
+test "resource ID allocator reports an empty assigned range as exhausted" {
+    var resource_ids = ResourceIdAllocator.init(0x2000, 0);
+    try std.testing.expectError(error.ResourceIdsExhausted, resource_ids.allocate());
 }
 
 fn deinitTestClient(client: *Client) void {
