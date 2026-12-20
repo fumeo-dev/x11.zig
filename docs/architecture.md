@@ -90,9 +90,11 @@ var response = try client.wait(cookie);
 defer response.deinit();
 ```
 
-- `send()` validates the Client, encodes the request, validates its framing,
-  registers request state, and writes to the buffered connection writer. It
-  does not explicitly flush.
+- `send()` checks that the Client is ready, invokes the request-owned encoder
+  to produce the complete packet, registers request state, and writes the bytes
+  to the buffered connection writer. It does not explicitly flush. The request
+  declaration owns valid X11 framing; Client does not inspect encoded bytes or
+  perform runtime packet validation.
 - `flush()` sends buffered request bytes.
 - `wait(cookie)` validates the typed Cookie, receives and routes packets as
   necessary, and returns the matching typed reply, X11 error, no-reply success,
@@ -102,6 +104,11 @@ defer response.deinit();
 - `discard(cookie)` abandons the caller's result. It does not cancel the request
   on the X server.
 - `waitEvent()` transfers the oldest queued raw event to the caller.
+
+A caller must eventually consume a result with `wait()` or abandon it with
+`discard()`. Dropping a Cookie value does not notify the Client and does not
+retire its request entry; unobserved entries remain owned by the Inbox until
+explicitly discarded, completed, or released when the Client closes.
 
 There is no separate no-reply `check()` method in the current API. A no-reply
 `wait()` waits for completion and returns success or the associated X11 error.
@@ -130,20 +137,62 @@ the explicit `wait()` and `discard()` lifecycle.
 
 ## Inbox and sequence tracking
 
-The X11 wire carries a 16-bit request sequence. The Client and Inbox track the
-full request sequence as a 64-bit value and reconstruct incoming 16-bit values
-relative to a sequence anchor.
+The X11 wire carries only the low 16 bits of each request sequence. The Inbox
+tracks four separate 64-bit watermarks; they describe different facts and must
+not be substituted for one another:
 
-The main state has distinct meanings:
+- `last_sequence_sent`: highest request sequence assigned and registered. It
+  does not claim that buffered request bytes have reached the socket.
+- `last_sequence_read`: full sequence reconstructed from the most recently
+  read reply, error, or sequence-bearing event. `KeymapNotify` has no sequence
+  and does not advance it.
+- `last_sequence_expected`: latest sequence that can act as a response/progress
+  reference for reconstructing future 16-bit values. Registering a reply-
+  producing request advances it immediately; incoming packet progress advances
+  it when a newer sequence is observed. No-reply requests do not advance it.
+- `last_sequence_done`: highest contiguous sequence known to have completed on
+  the server. A packet with sequence N proves requests below N are complete.
+  A single reply or error completes N; a multiple-response request remains
+  incomplete after an ordinary reply and becomes complete when Client identifies
+  its final reply or a later packet proves progress beyond it.
 
-- `requests_sent`: highest sequence assigned to an application or internal
-  synchronization request.
-- `sequence_anchor`: reference used to reconstruct full sequence values from
-  incoming 16-bit wire values.
-- `requests_done`: highest sequence known to have been processed by the server.
-- `entries`: per-request state and any queued raw reply/error packets.
-- `events`: FIFO of independently owned raw event packets.
-- `synchronization_sequence`: the optional internal `GetInputFocus` barrier.
+The Inbox reconstructs each sequence relative to `last_sequence_read`, then
+checks it against `last_sequence_sent`. The no-reply send window is bounded by
+the distance from `last_sequence_expected`: reply-producing requests establish
+new references themselves, while a run of no-reply requests eventually needs a
+`GetInputFocus` request. At a distance of `0xfffd`, Client queues that ordinary
+single-reply barrier before another no-reply request; no request may be assigned
+once the distance reaches `0xffff`. Waiting for a no-reply request queues the
+barrier when no later response/progress reference exists. A multiple-response
+request without an `isFinalReply()` discriminator uses the same barrier; a
+request with that discriminator can wait for its terminal reply directly.
+
+`GetInputFocus` is not a special Inbox request. Client registers it as an
+ordinary single-reply request and immediately discards it. The Inbox therefore
+uses the same entry, packet-draining, completion, and tombstone-retirement paths
+for synchronization as it does for application requests.
+
+`entries` is a sequence-keyed map and its key is the authoritative request
+identity. `Packet` stores only packet kind and owned bytes; it does not duplicate
+the sequence. `Entry` retains only request-specific state such as its response
+kind, request-type identity, queued packets, and discarded state. Multi-reply
+completion is derived from the shared watermark and response queue.
+
+The discarded-request min-heap stores the sequences of tombstones in
+minimum-first order. Callers may discard Cookies out of sequence order, while
+completion advances monotonically; the heap lets the Inbox retire every
+completed tombstone without scanning the request map on every packet. The
+request entry remains authoritative for routing late packets. The heap is
+bounded by the number of outstanding discarded requests, and completion
+progress removes its minimum entries as soon as they are safe to retire.
+
+`Inbox.receive(reader)` consumes exactly one packet from a borrowed Reader. It
+first reads a fixed header and derives packet kind, optional full sequence, and
+trailing payload length. It then delegates to event routing or reply/error
+routing. Event and retained-response payloads share one allocation/read helper;
+responses for discarded entries are drained directly from the Reader without
+allocating their payload. The Inbox stores raw packets only. Typed reply
+validation and decoding remain in `Client` and the request declaration.
 
 The event FIFO and each entry's response FIFO use `std.Deque`. The Inbox owns
 queued packet payloads: `popEvent()` transfers an event to its caller, while
@@ -151,17 +200,10 @@ consuming a response releases its packet. Inbox deinitialization releases all
 queued payloads before releasing each Deque's backing storage. `discard()`
 likewise releases the abandoned entry's queued responses.
 
-Replies and events share one ordered byte stream. Sequence progress establishes
-completion of earlier no-reply requests and helps detect missing replies.
-`KeymapNotify` is special because it has no sequence field. `GenericEvent` has
-a variable-length payload and is framed using its length field.
-
-The Client queues at most one synchronization request at a time. A
-`GetInputFocus` reply establishes a known point of server progress and keeps
-the 16-bit wire sequence from becoming ambiguous as the full sequence grows.
-
-`Inbox` stores raw packets only. Typed reply decoding belongs to `Client` and
-the request declaration, so packet framing does not depend on protocol types.
+Replies and events share one ordered byte stream. `GenericEvent` has a
+variable-length payload and is framed using its length field. The client-selected
+byte order remains fixed for the lifetime of the connection; transferred Events
+retain it so they can be decoded after Client closes.
 
 ## Ownership and lifetime
 

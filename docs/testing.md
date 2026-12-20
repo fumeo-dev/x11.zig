@@ -42,7 +42,7 @@ revision; do not treat a historical count as a guarantee for later changes.
 
 The core unit suite exercises:
 
-- `Client`: typed Cookies, request validation, waits, errors, ownership, and
+- `Client`: typed Cookies, request submission, waits, errors, ownership, and
   client-side lifecycle transitions.
 - `Inbox`: packet framing, sequence reconstruction, synchronization, reply
   routing, event and response FIFO wraparound/growth, ownership transfer,
@@ -116,5 +116,8 @@ for every declaration:
    Client or Inbox that created them.
 6. Use a live X server only for behavior that cannot be tested reliably with
    deterministic reader/writer fixtures.
-7. For a regression, add the smallest test that would have failed before the
+7. Request declarations own complete X11 packet encoding. Test their wire
+   encoders at the protocol layer; do not add Client-side tests that inspect
+   encoder output at runtime.
+8. For a regression, add the smallest test that would have failed before the
    fix.

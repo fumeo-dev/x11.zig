@@ -30,7 +30,6 @@ pub const PacketKind = enum {
 pub const Packet = struct {
     allocator: Allocator,
     kind: PacketKind,
-    sequence: u64,
     bytes: []u8,
 
     /// Releases the packet bytes.
@@ -68,14 +67,24 @@ pub const RequestState = union(enum) {
     done,
 };
 
+const HeaderKind = enum {
+    reply,
+    x11_error,
+    event,
+};
+
+const Header = struct {
+    bytes: [32]u8,
+    kind: HeaderKind,
+    sequence: ?u64,
+    extra_len: usize,
+};
+
 const Entry = struct {
     kind: RequestKind,
     /// Opaque identity supplied by the request owner.
     request_identity: []const u8 = "",
-    synchronization: bool = false,
     discarded: bool = false,
-    final_reply_received: bool = false,
-    terminal_error_received: bool = false,
     responses: std.Deque(Packet) = .empty,
 
     fn deinit(self: *Entry, allocator: Allocator) void {
@@ -95,28 +104,35 @@ const Entry = struct {
 allocator: Allocator,
 byte_order: Endian,
 
-/// Highest sequence assigned to an application or synchronization request.
-requests_sent: u64 = 0,
+/// Highest request sequence assigned by this Inbox.
+last_sequence_sent: u64 = 0,
 
-/// Internal anchor used to reconstruct the full sequence from the 16-bit wire value.
-sequence_anchor: u64 = 0,
+/// Full sequence carried by the most recently read packet with a sequence.
+/// KeymapNotify has no sequence and leaves this watermark unchanged.
+last_sequence_read: u64 = 0,
 
-/// Highest sequence known to have been fully processed by the server.
-requests_done: u64 = 0,
+/// Latest sequence that can serve as a response/progress reference for
+/// reconstructing future 16-bit sequence values. Reply-producing requests and
+/// newer incoming packets advance it; no-reply requests do not.
+last_sequence_expected: u64 = 0,
+
+/// Highest contiguous request sequence known to be fully processed. A packet
+/// with sequence N proves requests below N complete; a reply/error or final
+/// multi-reply marker can also complete N itself.
+last_sequence_done: u64 = 0,
 
 entries: std.array_hash_map.Auto(u64, Entry) = .empty,
 
-/// Min-heap of discarded request sequences. The request map remains the
-/// authoritative store; this heap only makes tombstone retirement efficient.
-discarded_sequences: std.ArrayList(u64) = .empty,
+/// Min-heap of out-of-order discarded request sequences. The Entry flag marks
+/// a tombstone for routing; this heap orders retirement by the completion
+/// watermark without scanning the request map on every packet.
+discarded_min_heap: std.ArrayList(u64) = .empty,
 
 events: std.Deque(Event) = .empty,
 
-synchronization_sequence: ?u64 = null,
-
-/// A synchronization request is inserted before the outstanding sequence
-/// window can become ambiguous. Once queued, the sequence window remains
-/// bounded until its response advances the read watermark.
+/// A normal single-reply request is inserted before a run of no-reply
+/// requests can make the 16-bit sequence window ambiguous. Its response
+/// advances the read and completion watermarks through ordinary routing.
 const synchronization_threshold: u64 = 0xfffd;
 const maximum_unread_sequence_distance: u64 = 0xffff;
 
@@ -142,33 +158,39 @@ pub fn deinit(self: *Inbox) void {
         event.deinit();
     }
     self.events.deinit(self.allocator);
-    self.discarded_sequences.deinit(self.allocator);
+    self.discarded_min_heap.deinit(self.allocator);
     self.* = undefined;
 }
 
-/// Returns true when a GetInputFocus synchronization request must be queued
-/// before another application request can safely be assigned.
+/// Returns true when another no-reply request would make 16-bit sequence
+/// reconstruction ambiguous without a newer response/progress reference.
 pub fn needsSync(self: *const Inbox) bool {
-    if (self.synchronization_sequence != null) return false;
-    return self.requests_sent - self.sequence_anchor >= synchronization_threshold;
+    return self.last_sequence_sent - self.last_sequence_expected >= synchronization_threshold;
 }
 
-/// Reserves map capacity for upcoming application and synchronization entries.
+/// Reserves map capacity for upcoming request entries.
 ///
 /// Call this before writing any corresponding request bytes. Once the capacity
 /// is reserved, registering up to `additional` entries cannot fail with OOM.
 pub fn reserveRequestEntries(self: *Inbox, additional: usize) !void {
-    if (additional > std.math.maxInt(u64) - self.requests_sent) {
+    if (additional > std.math.maxInt(u64) - self.last_sequence_sent) {
         return error.SequenceExhausted;
     }
     try self.entries.ensureUnusedCapacity(self.allocator, additional);
 }
 
+/// Reserves tombstone-heap capacity before registering a request that will be
+/// immediately discarded. This keeps synchronization registration atomic with
+/// respect to allocation failure.
+pub fn reserveDiscardCapacity(self: *Inbox, additional: usize) !void {
+    try self.discarded_min_heap.ensureUnusedCapacity(self.allocator, additional);
+}
+
 /// Assigns and registers the next application request sequence.
 ///
-/// The caller must first register a synchronization request when
-/// `needsSync()` is true. The unread sequence distance is bounded
-/// below 65,536 until the synchronization response establishes a new epoch.
+/// A no-reply request is rejected when a newer response reference is needed.
+/// Client supplies that reference through an ordinary single-reply request
+/// which it immediately discards, then retries the application registration.
 pub fn registerRequest(self: *Inbox, kind: RequestKind) !u64 {
     return self.registerRequestWithIdentity(kind, "");
 }
@@ -180,177 +202,150 @@ pub fn registerRequestWithIdentity(
     kind: RequestKind,
     request_identity: []const u8,
 ) !u64 {
-    const distance = self.requests_sent - self.sequence_anchor;
-    if (distance >= maximum_unread_sequence_distance) {
-        if (self.synchronization_sequence != null) return error.SynchronizationPending;
+    if (kind == .no_reply and self.needsSync()) {
         return error.SynchronizationRequired;
     }
-    if (self.needsSync()) return error.SynchronizationRequired;
+
+    const distance = self.last_sequence_sent - self.last_sequence_expected;
+    if (distance >= maximum_unread_sequence_distance) {
+        return error.SynchronizationRequired;
+    }
 
     const sequence = try self.nextSequence();
     try self.entries.putNoClobber(self.allocator, sequence, .{
         .kind = kind,
         .request_identity = request_identity,
     });
-    self.requests_sent = sequence;
-    return sequence;
-}
-
-/// Assigns an internal GetInputFocus synchronization request.
-///
-/// The Client uses this both for sequence-window maintenance and to establish
-/// completion of requests that do not have replies. Only one barrier may be
-/// outstanding. The reply or X11 error is consumed internally by `receive`.
-pub fn registerSync(self: *Inbox) !u64 {
-    if (self.synchronization_sequence != null) return error.SynchronizationPending;
-    if (self.requests_sent - self.sequence_anchor >= maximum_unread_sequence_distance) {
-        return error.SequenceWindowFull;
-    }
-
-    const sequence = try self.nextSequence();
-    try self.entries.putNoClobber(self.allocator, sequence, .{
-        .kind = .no_reply,
-        .synchronization = true,
-    });
-    self.requests_sent = sequence;
-    self.synchronization_sequence = sequence;
+    self.last_sequence_sent = sequence;
+    if (kind != .no_reply) self.last_sequence_expected = sequence;
     return sequence;
 }
 
 fn nextSequence(self: *const Inbox) !u64 {
-    if (self.requests_sent == std.math.maxInt(u64)) return error.SequenceExhausted;
-    return self.requests_sent + 1;
+    if (self.last_sequence_sent == std.math.maxInt(u64)) return error.SequenceExhausted;
+    return self.last_sequence_sent + 1;
 }
 
 /// Reads exactly one complete X11 packet and routes it to the appropriate
 /// request entry or event queue. Any error is fatal to the current connection:
 /// the header may already have been consumed when validation or I/O fails.
 pub fn receive(self: *Inbox, reader: *Reader) !void {
-    var header: [32]u8 = undefined;
-    try reader.readSliceAll(&header);
+    const header = try self.readHeader(reader);
 
-    const response_type = header[0] & 0x7f;
-    const is_error = header[0] == 0;
-    const is_reply = header[0] == 1;
-    const is_event = !is_error and !is_reply;
-    const is_keymap = is_event and response_type == 11;
-    const has_sequence = !is_keymap;
-
-    const extra_len = try extraLength(
-        &header,
-        is_reply or (is_event and response_type == 35),
-        self.byte_order,
-    );
-
-    const sequence: ?u64 = if (has_sequence)
-        try self.reconstructSeq(readU16(&header, 2, self.byte_order))
-    else
-        null;
-
-    if (is_event) {
-        var event = try self.readEvent(reader, &header, sequence, extra_len);
-        errdefer event.deinit();
-        try self.events.pushBack(self.allocator, event);
-        return;
-    }
-
-    const full_sequence = sequence.?;
-    const entry = self.entries.getPtr(full_sequence) orelse return error.UnknownRequestSequence;
-
-    if (entry.synchronization) {
-        try reader.discardAll(extra_len);
-        self.advanceDone(full_sequence);
-        self.removeEntry(full_sequence);
-        return;
-    }
-
-    if (entry.discarded) {
-        if (entry.kind == .no_reply and is_reply) return error.UnexpectedReply;
-        try reader.discardAll(extra_len);
-        if (is_error or entry.kind == .single) {
-            self.advanceDone(full_sequence);
-        }
-        return;
-    }
-
-    if (entry.final_reply_received) return error.PacketAfterFinalReply;
-    if (entry.terminal_error_received) return error.PacketAfterTerminalError;
-    if (full_sequence <= self.requests_done) return error.PacketAfterCompletion;
-    if (entry.kind == .no_reply and is_reply) return error.UnexpectedReply;
-    if (entry.kind == .single and entry.hasResponses()) return error.DuplicateReply;
-
-    var packet = try self.readPacket(reader, &header, if (is_error) .x11_error else .reply, full_sequence, extra_len);
-    errdefer packet.deinit();
-    try entry.responses.pushBack(self.allocator, packet);
-
-    if (is_error) entry.terminal_error_received = true;
-    if (is_error or entry.kind == .single) {
-        self.advanceDone(full_sequence);
+    switch (header.kind) {
+        .event => try self.receiveEvent(reader, &header),
+        .reply, .x11_error => try self.receiveResponse(reader, &header),
     }
 }
 
-fn reconstructSeq(self: *Inbox, wire_sequence: u16) !u64 {
-    const base = self.sequence_anchor & ~@as(u64, 0xffff);
+fn readHeader(self: *Inbox, reader: *Reader) !Header {
+    var bytes: [32]u8 = undefined;
+    try reader.readSliceAll(&bytes);
+
+    const kind: HeaderKind = switch (bytes[0]) {
+        0 => .x11_error,
+        1 => .reply,
+        else => .event,
+    };
+    const response_type = bytes[0] & 0x7f;
+    const has_sequence = kind != .event or response_type != 11;
+    const has_length = kind == .reply or (kind == .event and response_type == 35);
+    const extra_len = try extraLength(&bytes, has_length, self.byte_order);
+    const sequence: ?u64 = if (has_sequence)
+        try self.reconstructSequence(readU16(&bytes, 2, self.byte_order))
+    else
+        null;
+
+    return .{
+        .bytes = bytes,
+        .kind = kind,
+        .sequence = sequence,
+        .extra_len = extra_len,
+    };
+}
+
+fn reconstructSequence(self: *Inbox, wire_sequence: u16) !u64 {
+    const base = self.last_sequence_read & ~@as(u64, 0xffff);
     var sequence = base | wire_sequence;
 
-    if (sequence < self.sequence_anchor) {
+    if (sequence < self.last_sequence_read) {
         if (sequence > std.math.maxInt(u64) - 0x1_0000) return error.SequenceExhausted;
         sequence += 0x1_0000;
     }
 
-    if (sequence > self.requests_sent) return error.InvalidSequence;
+    if (sequence > self.last_sequence_sent) return error.InvalidSequence;
 
-    if (sequence > self.sequence_anchor) {
+    if (sequence > self.last_sequence_read) {
+        self.last_sequence_read = sequence;
         self.advanceDone(sequence - 1);
-        self.sequence_anchor = sequence;
+    }
+    if (sequence > self.last_sequence_expected) {
+        self.last_sequence_expected = sequence;
     }
 
     return sequence;
 }
 
-fn readEvent(
-    self: *Inbox,
-    reader: *Reader,
-    header: *const [32]u8,
-    sequence: ?u64,
-    extra_len: usize,
-) !Event {
-    const total_len = try totalLength(extra_len);
-    const bytes = try self.allocator.alloc(u8, total_len);
-    errdefer self.allocator.free(bytes);
+fn receiveEvent(self: *Inbox, reader: *Reader, header: *const Header) !void {
+    var event = try self.readEvent(reader, header);
+    errdefer event.deinit();
+    try self.events.pushBack(self.allocator, event);
+}
 
-    @memcpy(bytes[0..32], header);
-    try reader.readSliceAll(bytes[32..]);
+fn receiveResponse(self: *Inbox, reader: *Reader, header: *const Header) !void {
+    const sequence = header.sequence.?;
+    const entry = self.entries.getPtr(sequence) orelse return error.UnknownRequestSequence;
 
+    if (entry.discarded) {
+        if (entry.kind == .no_reply and header.kind == .reply) return error.UnexpectedReply;
+        try reader.discardAll(header.extra_len);
+        if (header.kind == .x11_error or entry.kind == .single) {
+            self.advanceDone(sequence);
+        }
+        return;
+    }
+
+    if (sequence <= self.last_sequence_done) return error.PacketAfterCompletion;
+    if (entry.kind == .no_reply and header.kind == .reply) return error.UnexpectedReply;
+
+    var packet = try self.readPacket(reader, header);
+    errdefer packet.deinit();
+    try entry.responses.pushBack(self.allocator, packet);
+
+    if (header.kind == .x11_error or entry.kind == .single) {
+        self.advanceDone(sequence);
+    }
+}
+
+fn readEvent(self: *Inbox, reader: *Reader, header: *const Header) !Event {
     return .{
         .allocator = self.allocator,
         .byte_order = self.byte_order,
-        .sequence = sequence,
-        .bytes = bytes,
+        .sequence = header.sequence,
+        .bytes = try self.readBytes(reader, header),
     };
 }
 
-fn readPacket(
-    self: *Inbox,
-    reader: *Reader,
-    header: *const [32]u8,
-    kind: PacketKind,
-    sequence: u64,
-    extra_len: usize,
-) !Packet {
-    const total_len = try totalLength(extra_len);
+fn readPacket(self: *Inbox, reader: *Reader, header: *const Header) !Packet {
+    return .{
+        .allocator = self.allocator,
+        .kind = switch (header.kind) {
+            .reply => .reply,
+            .x11_error => .x11_error,
+            .event => unreachable,
+        },
+        .bytes = try self.readBytes(reader, header),
+    };
+}
+
+fn readBytes(self: *Inbox, reader: *Reader, header: *const Header) ![]u8 {
+    const total_len = try totalLength(header.extra_len);
     const bytes = try self.allocator.alloc(u8, total_len);
     errdefer self.allocator.free(bytes);
 
-    @memcpy(bytes[0..32], header);
+    @memcpy(bytes[0..32], &header.bytes);
     try reader.readSliceAll(bytes[32..]);
-
-    return .{
-        .allocator = self.allocator,
-        .kind = kind,
-        .sequence = sequence,
-        .bytes = bytes,
-    };
+    return bytes;
 }
 
 fn extraLength(
@@ -395,13 +390,13 @@ fn readU32(bytes: *const [32]u8, offset: usize, byte_order: Endian) u32 {
 /// Returns the current state of an application request.
 pub fn status(self: *const Inbox, sequence: u64) !RequestState {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
-    if (entry.discarded or entry.synchronization) return error.InvalidSequence;
+    if (entry.discarded) return error.InvalidSequence;
     if (entry.responses.frontPtr()) |packet| return .{ .packet = packet };
 
     return switch (entry.kind) {
-        .no_reply => if (sequence <= self.requests_done) .success else .pending,
-        .single => if (sequence <= self.requests_done) .missing_reply else .pending,
-        .multiple => if (sequence <= self.requests_done) .done else .pending,
+        .no_reply => if (sequence <= self.last_sequence_done) .success else .pending,
+        .single => if (sequence <= self.last_sequence_done) .missing_reply else .pending,
+        .multiple => if (sequence <= self.last_sequence_done) .done else .pending,
     };
 }
 
@@ -412,9 +407,7 @@ pub fn matchesRequestIdentity(
     request_identity: []const u8,
 ) bool {
     const entry = self.entries.get(sequence) orelse return false;
-    return !entry.discarded and
-        !entry.synchronization and
-        std.mem.eql(u8, entry.request_identity, request_identity);
+    return !entry.discarded and std.mem.eql(u8, entry.request_identity, request_identity);
 }
 
 /// Frees and consumes the first unread response packet.
@@ -424,20 +417,15 @@ pub fn matchesRequestIdentity(
 /// completed state. An X11 error is terminal for every request kind.
 pub fn consume(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
-    if (entry.discarded or entry.synchronization or !entry.hasResponses()) {
-        return error.NoResponseAvailable;
-    }
+    if (entry.discarded or !entry.hasResponses()) return error.NoResponseAvailable;
 
     var packet = entry.responses.popFront().?;
     const packet_kind = packet.kind;
     packet.deinit();
 
-    const has_more = entry.hasResponses();
-    const should_remove = !has_more and (packet_kind == .x11_error or entry.kind == .single);
-
-    if (should_remove) {
-        self.removeEntry(sequence);
-    }
+    const should_remove = !entry.hasResponses() and
+        (packet_kind == .x11_error or entry.kind == .single);
+    if (should_remove) self.removeEntry(sequence);
 }
 
 /// Marks a decoded multiple-response packet as the final reply.
@@ -446,19 +434,12 @@ pub fn consume(self: *Inbox, sequence: u64) !void {
 /// is still returned as `.packet`; the next `status` returns `.done`.
 pub fn markFinal(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
-    if (entry.discarded or entry.synchronization or entry.kind != .multiple) {
-        return error.InvalidRequestKind;
-    }
+    if (entry.discarded or entry.kind != .multiple) return error.InvalidRequestKind;
     if (!entry.hasResponses()) return error.NoResponseAvailable;
-    if (entry.responses.frontPtr().?.kind != .reply) {
-        return error.InvalidPacket;
-    }
+    if (entry.responses.frontPtr().?.kind != .reply) return error.InvalidPacket;
 
-    if (entry.responses.len > 1) {
-        return error.RepliesAfterFinalReply;
-    }
+    if (entry.responses.len > 1) return error.RepliesAfterFinalReply;
 
-    entry.final_reply_received = true;
     self.advanceDone(sequence);
 }
 
@@ -466,11 +447,9 @@ pub fn markFinal(self: *Inbox, sequence: u64) !void {
 /// been observed and all queued packets have been consumed.
 pub fn finish(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
-    if (entry.discarded or entry.synchronization or entry.kind != .multiple) {
-        return error.InvalidRequestKind;
-    }
+    if (entry.discarded or entry.kind != .multiple) return error.InvalidRequestKind;
     if (entry.hasResponses()) return error.ResponsesPending;
-    if (sequence > self.requests_done) return error.RequestPending;
+    if (sequence > self.last_sequence_done) return error.RequestPending;
     self.removeEntry(sequence);
 }
 
@@ -478,10 +457,8 @@ pub fn finish(self: *Inbox, sequence: u64) !void {
 /// result. Packet results must instead be consumed with `consume`.
 pub fn finishResult(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
-    if (entry.discarded or entry.synchronization or entry.hasResponses()) {
-        return error.InvalidState;
-    }
-    if (sequence > self.requests_done) return error.RequestPending;
+    if (entry.discarded or entry.hasResponses()) return error.InvalidState;
+    if (sequence > self.last_sequence_done) return error.RequestPending;
     if (entry.kind == .multiple) return error.InvalidRequestKind;
     self.removeEntry(sequence);
 }
@@ -490,14 +467,14 @@ pub fn finishResult(self: *Inbox, sequence: u64) !void {
 /// This does not cancel or remove the request from the X server.
 pub fn discard(self: *Inbox, sequence: u64) !void {
     const entry = self.entries.getPtr(sequence) orelse return error.InvalidSequence;
-    if (entry.discarded or entry.synchronization) return error.InvalidSequence;
+    if (entry.discarded) return error.InvalidSequence;
 
-    if (sequence <= self.requests_done) {
+    if (sequence <= self.last_sequence_done) {
         self.removeEntry(sequence);
         return;
     }
 
-    try self.discarded_sequences.ensureUnusedCapacity(self.allocator, 1);
+    try self.discarded_min_heap.ensureUnusedCapacity(self.allocator, 1);
 
     while (entry.responses.len != 0) {
         var packet = entry.responses.popFront().?;
@@ -517,52 +494,52 @@ pub fn popEvent(self: *Inbox) ?Event {
 }
 
 fn advanceDone(self: *Inbox, sequence: u64) void {
-    if (sequence > self.requests_done) self.requests_done = sequence;
+    if (sequence > self.last_sequence_done) self.last_sequence_done = sequence;
     self.retireDiscarded();
 }
 
 fn retireDiscarded(self: *Inbox) void {
-    while (self.discarded_sequences.items.len != 0) {
-        if (self.discarded_sequences.items[0] > self.requests_done) break;
+    while (self.discarded_min_heap.items.len != 0) {
+        if (self.discarded_min_heap.items[0] > self.last_sequence_done) break;
         const sequence = self.popDiscarded();
         self.removeEntry(sequence);
     }
 }
 
 fn pushDiscarded(self: *Inbox, sequence: u64) void {
-    self.discarded_sequences.appendAssumeCapacity(sequence);
+    self.discarded_min_heap.appendAssumeCapacity(sequence);
 
-    var index = self.discarded_sequences.items.len - 1;
+    var index = self.discarded_min_heap.items.len - 1;
     while (index != 0) {
         const parent = (index - 1) / 2;
-        if (self.discarded_sequences.items[parent] <= self.discarded_sequences.items[index]) break;
-        std.mem.swap(u64, &self.discarded_sequences.items[parent], &self.discarded_sequences.items[index]);
+        if (self.discarded_min_heap.items[parent] <= self.discarded_min_heap.items[index]) break;
+        std.mem.swap(u64, &self.discarded_min_heap.items[parent], &self.discarded_min_heap.items[index]);
         index = parent;
     }
 }
 
 fn popDiscarded(self: *Inbox) u64 {
-    const minimum = self.discarded_sequences.items[0];
-    const last_index = self.discarded_sequences.items.len - 1;
-    const last = self.discarded_sequences.items[last_index];
-    self.discarded_sequences.items.len = last_index;
+    const minimum = self.discarded_min_heap.items[0];
+    const last_index = self.discarded_min_heap.items.len - 1;
+    const last = self.discarded_min_heap.items[last_index];
+    self.discarded_min_heap.items.len = last_index;
 
     if (last_index == 0) return minimum;
 
-    self.discarded_sequences.items[0] = last;
+    self.discarded_min_heap.items[0] = last;
     var index: usize = 0;
     while (true) {
         const left = index * 2 + 1;
-        if (left >= self.discarded_sequences.items.len) break;
+        if (left >= self.discarded_min_heap.items.len) break;
         const right = left + 1;
         var smallest = left;
-        if (right < self.discarded_sequences.items.len and
-            self.discarded_sequences.items[right] < self.discarded_sequences.items[left])
+        if (right < self.discarded_min_heap.items.len and
+            self.discarded_min_heap.items[right] < self.discarded_min_heap.items[left])
         {
             smallest = right;
         }
-        if (self.discarded_sequences.items[index] <= self.discarded_sequences.items[smallest]) break;
-        std.mem.swap(u64, &self.discarded_sequences.items[index], &self.discarded_sequences.items[smallest]);
+        if (self.discarded_min_heap.items[index] <= self.discarded_min_heap.items[smallest]) break;
+        std.mem.swap(u64, &self.discarded_min_heap.items[index], &self.discarded_min_heap.items[smallest]);
         index = smallest;
     }
 
@@ -573,9 +550,6 @@ fn removeEntry(self: *Inbox, sequence: u64) void {
     if (self.entries.fetchSwapRemove(sequence)) |removed| {
         var entry = removed.value;
         entry.deinit(self.allocator);
-    }
-    if (self.synchronization_sequence == sequence) {
-        self.synchronization_sequence = null;
     }
 }
 
@@ -723,12 +697,12 @@ test "reserveRequestEntries preflights sequence exhaustion" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
-    inbox.requests_sent = std.math.maxInt(u64) - 1;
+    inbox.last_sequence_sent = std.math.maxInt(u64) - 1;
     try std.testing.expectError(
         error.SequenceExhausted,
         inbox.reserveRequestEntries(2),
     );
-    try std.testing.expectEqual(std.math.maxInt(u64) - 1, inbox.requests_sent);
+    try std.testing.expectEqual(std.math.maxInt(u64) - 1, inbox.last_sequence_sent);
     try std.testing.expectEqual(@as(usize, 0), inbox.entries.count());
 }
 
@@ -778,7 +752,7 @@ test "single reply is retained until consumed" {
     const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try std.testing.expectEqual(PacketKind.reply, state.packet.kind);
-    try std.testing.expectEqual(sequence, state.packet.sequence);
+    try std.testing.expectEqual(sequence, inbox.last_sequence_read);
 
     try inbox.consume(sequence);
     try std.testing.expectError(error.InvalidSequence, inbox.status(sequence));
@@ -794,7 +768,7 @@ test "single request completion without a reply is reported" {
     var reader = Reader.fixed(&event_bytes);
     try inbox.receive(&reader);
 
-    try std.testing.expectEqual(@as(u64, first), inbox.requests_done);
+    try std.testing.expectEqual(@as(u64, first), inbox.last_sequence_done);
     const state = try inbox.status(first);
     try std.testing.expect(std.meta.activeTag(state) == .missing_reply);
     try inbox.finishResult(first);
@@ -811,7 +785,7 @@ test "no-reply request completes only before the observed event sequence" {
     var reader = Reader.fixed(&event_bytes);
     try inbox.receive(&reader);
 
-    try std.testing.expectEqual(@as(u64, 1), inbox.requests_done);
+    try std.testing.expectEqual(@as(u64, 1), inbox.last_sequence_done);
     const first_state = try inbox.status(first);
     try std.testing.expect(std.meta.activeTag(first_state) == .success);
     try inbox.finishResult(first);
@@ -835,6 +809,7 @@ test "multiple replies preserve FIFO order and finish after completion" {
 
     var state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
+    try std.testing.expectEqual(@as(u64, 0), inbox.last_sequence_done);
     try inbox.consume(sequence);
 
     state = try inbox.status(sequence);
@@ -937,7 +912,7 @@ test "events are FIFO and KeymapNotify has no sequence" {
     defer inbox.deinit();
 
     _ = try inbox.registerRequest(.no_reply);
-    const first_bytes = makeEvent(2, 0, .little);
+    const first_bytes = makeEvent(2, 1, .little);
     const keymap_bytes = makeEvent(11, 0, .little);
 
     var first_reader = Reader.fixed(&first_bytes);
@@ -947,11 +922,13 @@ test "events are FIFO and KeymapNotify has no sequence" {
 
     var first = inbox.popEvent().?;
     defer first.deinit();
-    try std.testing.expectEqual(@as(?u64, 0), first.sequence);
+    try std.testing.expectEqual(@as(?u64, 1), first.sequence);
+    try std.testing.expectEqual(@as(u64, 1), inbox.last_sequence_read);
 
     var keymap = inbox.popEvent().?;
     defer keymap.deinit();
     try std.testing.expectEqual(@as(?u64, null), keymap.sequence);
+    try std.testing.expectEqual(@as(u64, 1), inbox.last_sequence_read);
     try std.testing.expectEqual(@as(u8, 11), keymap.bytes[0] & 0x7f);
     try std.testing.expect(inbox.popEvent() == null);
 }
@@ -1018,9 +995,10 @@ test "sequence reconstruction crosses the 16-bit boundary" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
-    inbox.requests_sent = 0xffff;
-    inbox.sequence_anchor = 0xffff;
-    inbox.requests_done = 0xffff;
+    inbox.last_sequence_sent = 0xffff;
+    inbox.last_sequence_read = 0xffff;
+    inbox.last_sequence_expected = 0xffff;
+    inbox.last_sequence_done = 0xffff;
 
     const sequence = try inbox.registerRequest(.single);
     try std.testing.expectEqual(@as(u64, 0x1_0000), sequence);
@@ -1031,170 +1009,160 @@ test "sequence reconstruction crosses the 16-bit boundary" {
 
     const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
-    try std.testing.expectEqual(sequence, state.packet.sequence);
+    try std.testing.expectEqual(sequence, inbox.last_sequence_read);
 }
 
-test "an explicit synchronization completes earlier no-reply requests" {
+test "a discarded single-reply request establishes no-reply completion" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
     const request = try inbox.registerRequest(.no_reply);
-    const synchronization = try inbox.registerSync();
-    try std.testing.expectEqual(@as(u64, 2), synchronization);
-
+    const barrier = try inbox.registerRequest(.single);
+    try inbox.discard(barrier);
     const following = try inbox.registerRequest(.single);
+    try std.testing.expectEqual(@as(u64, 2), barrier);
     try std.testing.expectEqual(@as(u64, 3), following);
 
-    const bytes = makeReply(@truncate(synchronization), .little);
+    const bytes = makeReply(@truncate(barrier), .little);
     var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    try std.testing.expectEqual(synchronization, inbox.requests_done);
+    try std.testing.expectEqual(barrier, inbox.last_sequence_done);
     const state = try inbox.status(request);
     try std.testing.expect(std.meta.activeTag(state) == .success);
     try inbox.finishResult(request);
+    try std.testing.expect(std.meta.activeTag(try inbox.status(following)) == .pending);
 }
 
-test "synchronization is requested before a sequence wrap can become ambiguous" {
+test "reply-bearing requests re-establish the no-reply sequence window" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
-    inbox.requests_sent = synchronization_threshold;
-    inbox.sequence_anchor = 0;
+    inbox.last_sequence_sent = synchronization_threshold;
+    inbox.last_sequence_read = 0;
+    inbox.last_sequence_expected = 0;
     try std.testing.expect(inbox.needsSync());
     try std.testing.expectError(
         error.SynchronizationRequired,
-        inbox.registerRequest(.single),
+        inbox.registerRequest(.no_reply),
     );
 
-    const synchronization = try inbox.registerSync();
-    try std.testing.expectEqual(synchronization_threshold + 1, synchronization);
+    const barrier = try inbox.registerRequest(.single);
+    try inbox.discard(barrier);
+    try std.testing.expectEqual(synchronization_threshold + 1, barrier);
+    try std.testing.expectEqual(barrier, inbox.last_sequence_expected);
     try std.testing.expect(!inbox.needsSync());
 
     const application = try inbox.registerRequest(.single);
-    try std.testing.expectEqual(synchronization_threshold + 2, application);
-    try std.testing.expectError(
-        error.SynchronizationPending,
-        inbox.registerRequest(.single),
-    );
-
-    const sync_bytes = makeReply(@truncate(synchronization), .little);
-    var reader = Reader.fixed(&sync_bytes);
-    try inbox.receive(&reader);
-
-    try std.testing.expectEqual(synchronization, inbox.requests_done);
-    try std.testing.expect(inbox.synchronization_sequence == null);
-    const next_application = try inbox.registerRequest(.no_reply);
-    try std.testing.expectEqual(synchronization_threshold + 3, next_application);
+    try std.testing.expectEqual(barrier + 1, application);
+    const next_no_reply = try inbox.registerRequest(.no_reply);
+    try std.testing.expectEqual(application + 1, next_no_reply);
 }
 
-test "synchronization reconstructs its reply across the 16-bit boundary" {
+test "a discarded single-reply barrier reconstructs across the 16-bit boundary" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
     const anchor: u64 = 0xffff;
-    inbox.sequence_anchor = anchor;
-    inbox.requests_sent = anchor + synchronization_threshold;
+    inbox.last_sequence_read = anchor;
+    inbox.last_sequence_expected = anchor;
+    inbox.last_sequence_done = anchor;
+    inbox.last_sequence_sent = anchor + synchronization_threshold;
     try std.testing.expect(inbox.needsSync());
 
-    const synchronization = try inbox.registerSync();
-    try std.testing.expectEqual(anchor + synchronization_threshold + 1, synchronization);
+    const barrier = try inbox.registerRequest(.single);
+    try inbox.discard(barrier);
+    try std.testing.expectEqual(anchor + synchronization_threshold + 1, barrier);
     const following = try inbox.registerRequest(.single);
-    try std.testing.expectEqual(synchronization + 1, following);
+    try std.testing.expectEqual(barrier + 1, following);
 
-    const sync_bytes = makeReply(@truncate(synchronization), .little);
-    var reader = Reader.fixed(&sync_bytes);
+    const bytes = makeReply(@truncate(barrier), .little);
+    var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    try std.testing.expectEqual(synchronization, inbox.sequence_anchor);
-    try std.testing.expectEqual(synchronization, inbox.requests_done);
-    try std.testing.expect(inbox.synchronization_sequence == null);
-
-    const following_state = try inbox.status(following);
-    try std.testing.expect(std.meta.activeTag(following_state) == .pending);
-
-    const next = try inbox.registerRequest(.no_reply);
-    try std.testing.expectEqual(following + 1, next);
+    try std.testing.expectEqual(barrier, inbox.last_sequence_read);
+    try std.testing.expectEqual(barrier, inbox.last_sequence_done);
+    try std.testing.expectEqual(barrier + 1, inbox.last_sequence_expected);
+    try std.testing.expect(std.meta.activeTag(try inbox.status(following)) == .pending);
 }
 
-test "synchronization X11 errors clear the barrier and advance completion" {
+test "a discarded single-reply barrier drains its X11 error" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
     const earlier = try inbox.registerRequest(.no_reply);
-    const synchronization = try inbox.registerSync();
+    const barrier = try inbox.registerRequest(.single);
+    try inbox.discard(barrier);
     const following = try inbox.registerRequest(.single);
 
-    const bytes = makeError(@truncate(synchronization), .little);
+    const bytes = makeError(@truncate(barrier), .little);
     var reader = Reader.fixed(&bytes);
     try inbox.receive(&reader);
 
-    try std.testing.expectEqual(synchronization, inbox.requests_done);
-    try std.testing.expect(inbox.synchronization_sequence == null);
-
+    try std.testing.expectEqual(barrier, inbox.last_sequence_done);
     const earlier_state = try inbox.status(earlier);
     try std.testing.expect(std.meta.activeTag(earlier_state) == .success);
     try inbox.finishResult(earlier);
-
-    const following_state = try inbox.status(following);
-    try std.testing.expect(std.meta.activeTag(following_state) == .pending);
-
-    const next = try inbox.registerRequest(.no_reply);
-    try std.testing.expectEqual(synchronization + 2, next);
+    try std.testing.expect(std.meta.activeTag(try inbox.status(following)) == .pending);
+    try std.testing.expect(!inbox.entries.contains(barrier));
 }
 
-test "only one synchronization barrier may be outstanding" {
+test "discarded single-reply barriers retire independently" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
-    const first = try inbox.registerSync();
-    try std.testing.expectError(error.SynchronizationPending, inbox.registerSync());
+    const first = try inbox.registerRequest(.single);
+    try inbox.discard(first);
+    const application = try inbox.registerRequest(.no_reply);
+    const second = try inbox.registerRequest(.single);
+    try inbox.discard(second);
 
-    const application = try inbox.registerRequest(.single);
-    try std.testing.expectEqual(first + 1, application);
+    const first_reply = makeReply(@truncate(first), .little);
+    var first_reader = Reader.fixed(&first_reply);
+    try inbox.receive(&first_reader);
+    try std.testing.expect(!inbox.entries.contains(first));
+    try std.testing.expect(inbox.entries.contains(second));
 
-    const reply = makeReply(@truncate(first), .little);
-    var reader = Reader.fixed(&reply);
-    try inbox.receive(&reader);
-    try std.testing.expect(inbox.synchronization_sequence == null);
-
-    const second = try inbox.registerSync();
-    try std.testing.expectEqual(application + 1, second);
+    const second_reply = makeReply(@truncate(second), .little);
+    var second_reader = Reader.fixed(&second_reply);
+    try inbox.receive(&second_reader);
+    try std.testing.expect(!inbox.entries.contains(second));
+    try std.testing.expectEqual(second, inbox.last_sequence_done);
+    try std.testing.expect(std.meta.activeTag(try inbox.status(application)) == .success);
 }
 
-test "synchronization completes a multiple request after its replies" {
+test "a later discarded single-reply request completes multiple replies" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
     const request = try inbox.registerRequest(.multiple);
-    const synchronization = try inbox.registerSync();
+    const barrier = try inbox.registerRequest(.single);
+    try inbox.discard(barrier);
 
     const first = makeReply(@truncate(request), .little);
     var first_reader = Reader.fixed(&first);
     try inbox.receive(&first_reader);
-
     const second = makeReply(@truncate(request), .little);
     var second_reader = Reader.fixed(&second);
     try inbox.receive(&second_reader);
+    try std.testing.expectEqual(request - 1, inbox.last_sequence_done);
 
-    const barrier = makeReply(@truncate(synchronization), .little);
-    var barrier_reader = Reader.fixed(&barrier);
+    const barrier_bytes = makeReply(@truncate(barrier), .little);
+    var barrier_reader = Reader.fixed(&barrier_bytes);
     try inbox.receive(&barrier_reader);
 
     var state = try inbox.status(request);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try inbox.consume(request);
-
     state = try inbox.status(request);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
     try inbox.consume(request);
-
     state = try inbox.status(request);
     try std.testing.expect(std.meta.activeTag(state) == .done);
     try inbox.finish(request);
 }
 
-test "multiple request rejects packets after a terminal X11 error" {
+test "multiple request rejects packets after its terminal error completion" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
@@ -1206,12 +1174,12 @@ test "multiple request rejects packets after a terminal X11 error" {
     const trailing_reply = makeReply(@truncate(sequence), .little);
     var reply_reader = Reader.fixed(&trailing_reply);
     try std.testing.expectError(
-        error.PacketAfterTerminalError,
+        error.PacketAfterCompletion,
         inbox.receive(&reply_reader),
     );
 }
 
-test "multiple request rejects packets after an observed final reply" {
+test "multiple request rejects packets after its final reply completion" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
@@ -1226,7 +1194,7 @@ test "multiple request rejects packets after an observed final reply" {
     const trailing_reply = makeReply(@truncate(sequence), .little);
     var trailing_reader = Reader.fixed(&trailing_reply);
     try std.testing.expectError(
-        error.PacketAfterFinalReply,
+        error.PacketAfterCompletion,
         inbox.receive(&trailing_reader),
     );
 }
@@ -1280,10 +1248,25 @@ test "big-endian reply sequences are decoded correctly" {
 
     const state = try inbox.status(sequence);
     try std.testing.expect(std.meta.activeTag(state) == .packet);
-    try std.testing.expectEqual(sequence, state.packet.sequence);
+    try std.testing.expectEqual(sequence, inbox.last_sequence_read);
 }
 
-test "discard heap retires tombstones in sequence order" {
+test "big-endian X11 error sequences are decoded correctly" {
+    var inbox = Inbox.init(std.testing.allocator, .big);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    const bytes = makeError(@truncate(sequence), .big);
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+
+    const state = try inbox.status(sequence);
+    try std.testing.expect(std.meta.activeTag(state) == .packet);
+    try std.testing.expectEqual(PacketKind.x11_error, state.packet.kind);
+    try std.testing.expectEqual(sequence, inbox.last_sequence_read);
+}
+
+test "discard min-heap retires tombstones in sequence order" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
@@ -1305,29 +1288,155 @@ test "discard heap retires tombstones in sequence order" {
     try std.testing.expect(!inbox.entries.contains(third));
 }
 
-test "synchronization cannot push an already full sequence window past one epoch" {
+test "reply-bearing request can re-establish a full sequence window" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
-    inbox.requests_sent = maximum_unread_sequence_distance;
-    inbox.sequence_anchor = 0;
+    inbox.last_sequence_sent = maximum_unread_sequence_distance - 1;
+    inbox.last_sequence_expected = 0;
+    inbox.last_sequence_read = 0;
 
+    try std.testing.expect(inbox.needsSync());
     try std.testing.expectError(
-        error.SequenceWindowFull,
-        inbox.registerSync(),
+        error.SynchronizationRequired,
+        inbox.registerRequest(.no_reply),
     );
+
+    const sequence = try inbox.registerRequest(.single);
+    try std.testing.expectEqual(maximum_unread_sequence_distance, sequence);
+    try std.testing.expectEqual(sequence, inbox.last_sequence_expected);
+    try std.testing.expect(!inbox.needsSync());
 }
 
 test "sequence exhaustion never wraps the 64-bit request counter" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();
 
-    inbox.requests_sent = std.math.maxInt(u64);
-    inbox.sequence_anchor = inbox.requests_sent;
-    inbox.requests_done = inbox.requests_sent;
+    inbox.last_sequence_sent = std.math.maxInt(u64);
+    inbox.last_sequence_read = inbox.last_sequence_sent;
+    inbox.last_sequence_expected = inbox.last_sequence_sent;
+    inbox.last_sequence_done = inbox.last_sequence_sent;
 
     try std.testing.expectError(
         error.SequenceExhausted,
+        inbox.registerRequest(.single),
+    );
+}
+
+test "sequence watermarks distinguish assignment, read, expected reference, and completion" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const first = try inbox.registerRequest(.no_reply);
+    try std.testing.expectEqual(@as(u64, 1), inbox.last_sequence_sent);
+    try std.testing.expectEqual(@as(u64, 0), inbox.last_sequence_read);
+    try std.testing.expectEqual(@as(u64, 0), inbox.last_sequence_expected);
+    try std.testing.expectEqual(@as(u64, 0), inbox.last_sequence_done);
+
+    const second = try inbox.registerRequest(.single);
+    try std.testing.expectEqual(second, inbox.last_sequence_expected);
+    const third = try inbox.registerRequest(.no_reply);
+    try std.testing.expectEqual(second, inbox.last_sequence_expected);
+
+    const event = makeEvent(2, @truncate(third), .little);
+    var reader = Reader.fixed(&event);
+    try inbox.receive(&reader);
+
+    try std.testing.expectEqual(third, inbox.last_sequence_read);
+    try std.testing.expectEqual(third, inbox.last_sequence_expected);
+    try std.testing.expectEqual(second, inbox.last_sequence_done);
+    try std.testing.expect(std.meta.activeTag(try inbox.status(first)) == .success);
+    try std.testing.expect(std.meta.activeTag(try inbox.status(second)) == .missing_reply);
+    try std.testing.expect(std.meta.activeTag(try inbox.status(third)) == .pending);
+}
+
+test "big-endian event sequences advance read and completion watermarks" {
+    var inbox = Inbox.init(std.testing.allocator, .big);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.no_reply);
+    const bytes = makeEvent(2, @truncate(sequence), .big);
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+
+    var event = inbox.popEvent().?;
+    defer event.deinit();
+    try std.testing.expectEqual(@as(?u64, sequence), event.sequence);
+    try std.testing.expectEqual(sequence, inbox.last_sequence_read);
+    try std.testing.expectEqual(sequence - 1, inbox.last_sequence_done);
+}
+
+test "discarded response payload is drained without allocation" {
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var inbox = Inbox.init(failing_allocator.allocator(), .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    try inbox.discard(sequence);
+    failing_allocator.fail_index = failing_allocator.alloc_index;
+
+    var bytes: [36]u8 = @splat(0);
+    bytes[0] = 1;
+    writeU16(bytes[0..], 2, @truncate(sequence), .little);
+    bytes[4] = 1; // Four-byte reply payload, drained without allocation.
+    bytes[32] = 0xde;
+    bytes[33] = 0xad;
+    bytes[34] = 0xbe;
+    bytes[35] = 0xef;
+
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+    try std.testing.expect(!inbox.entries.contains(sequence));
+    var trailing: [1]u8 = undefined;
+    try std.testing.expectError(error.EndOfStream, reader.readSliceAll(&trailing));
+}
+
+test "discarded no-reply entries retire after later sequence progress" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const discarded = try inbox.registerRequest(.no_reply);
+    const following = try inbox.registerRequest(.single);
+    try inbox.discard(discarded);
+
+    const bytes = makeReply(@truncate(following), .little);
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+
+    try std.testing.expect(!inbox.entries.contains(discarded));
+    const state = try inbox.status(following);
+    try std.testing.expect(std.meta.activeTag(state) == .packet);
+}
+
+test "discarded requests retire throughout sustained send and progress" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    for (0..512) |_| {
+        const sequence = try inbox.registerRequest(.single);
+        try inbox.discard(sequence);
+
+        const bytes = makeReply(@truncate(sequence), .little);
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+
+        try std.testing.expect(!inbox.entries.contains(sequence));
+        try std.testing.expectEqual(@as(usize, 0), inbox.discarded_min_heap.items.len);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), inbox.entries.count());
+}
+
+test "a reply-bearing request is rejected after the sequence window is ambiguous" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    inbox.last_sequence_sent = maximum_unread_sequence_distance;
+    inbox.last_sequence_expected = 0;
+    inbox.last_sequence_read = 0;
+
+    try std.testing.expectError(
+        error.SynchronizationRequired,
         inbox.registerRequest(.single),
     );
 }
