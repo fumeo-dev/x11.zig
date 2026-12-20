@@ -77,6 +77,22 @@ structure is introduced. The standalone `Handshake.perform()` API remains
 independently usable and continues to represent success, failure, and
 authentication-required outcomes.
 
+## Resource ID allocation
+
+The successful setup response assigns each connection a resource ID base and
+mask. `Client.allocateResourceId()` allocates from that range and returns the
+wire-level `u32` shared by all resource types (`Window`, `Pixmap`, `Cursor`,
+and so on). The first value is the base itself (the empty subset of mask
+bits); subsequent calls advance by the least significant set bit through the
+mask's contiguous range.
+
+Allocation state belongs to the Client, so IDs remain unique across different
+resource types on that connection. The allocator does not track resource
+creation or destruction and does not recycle IDs after a resource is freed.
+When the assigned range has been consumed, `allocateResourceId()` returns
+`error.ResourceIdsExhausted`. The call also observes the normal Client
+ready/failed/closed lifecycle.
+
 ## Request declaration contract
 
 A request declaration supplies compile-time metadata and wire operations:
