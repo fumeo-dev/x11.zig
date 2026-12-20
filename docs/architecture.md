@@ -242,36 +242,65 @@ transferred Events retain it so they can be decoded after Client closes.
 | Decoded response | Caller | Owns decoded allocations and must call `deinit()` exactly once. |
 | Transferred event | Caller | Owns raw packet bytes and must call `deinit()` exactly once. |
 
-An initialized Client is single-threaded and must not be copied. `Client.close()`
-is idempotent and does not flush pending output. `Connection.close()` is not
-idempotent. Responses and events transferred to callers can outlive the Client
-provided their allocator remains alive.
+An initialized Client is single-threaded and must not be copied. Its lifecycle is
+one mutually exclusive state:
+
+- `ready`: operations may be attempted.
+- `failed: anyerror`: a fatal operation failed; the first cause is retained
+  and returned by every later operation until the Client is closed.
+- `closed`: all Client-owned resources have been released; later operations
+  return `ClientClosed`.
+
+The only transitions are `ready -> failed`, `ready -> closed`, and
+`failed -> closed`. A later failure never replaces the first cause, and a
+closed Client cannot become failed or ready again. `Client.close()` is
+idempotent, transitions either a ready or failed Client to closed, releases the
+Inbox, setup response, connection buffers, and stream, and does not flush
+pending output. Outstanding Cookies become invalid. `Connection.close()`
+itself is not idempotent; Client ensures it is called only once. Responses and
+events transferred to callers can outlive the Client provided their allocator
+remains alive.
 
 Treat owning `Handshake.Response`, response, and event values as move-only in
 practice: do not copy them and then deinitialize multiple copies.
 
 ## Error behavior
 
-Failures fall into different categories:
+The public methods intentionally retain inferred error sets. Their failures can
+include standard I/O and allocator errors, request declaration encoder/decoder
+errors, and library validation errors. A single fixed public error set would
+couple the API to Zig's evolving I/O error sets and prevent request declarations
+from reporting their own useful errors.
 
-1. **X11 request errors** are decoded as `protocol.X11Error` and returned in the
-   response associated with the originating request.
-2. **Request-local decoding errors** can abandon that Cookie without
-   necessarily making the whole Client unusable. An `OutOfMemory` failure while
-   decoding a reply leaves the buffered packet available for retry.
-3. **Transport and packet-framing errors** can leave the stream partially
-   consumed. The Client records the first such failure and rejects later
-   operations.
-4. **Handshake failures** preserve the server's reason through
-   `Client.openWithDiagnostics()`; the legacy open methods still map
-   non-success statuses to their established generic errors.
-5. **Oversized packet headers** return `PacketTooLarge` before payload reads or
-   allocations. Because the fixed header has already been consumed, Client
-   treats this framing error as fatal to the connection.
+The lifecycle state determines whether an error is sticky:
 
-The public Client methods use inferred error sets and the sticky failure field
-is `?anyerror`. Whether named public error sets improve usability is an open
-question; document fatal versus request-local failures before changing this.
+| Operation | Request-local errors / results | Errors that fail the Client |
+| --- | --- | --- |
+| `open` / `openWithOptions` | Setup status is mapped to `HandshakeFailed` or `AuthenticationRequired`; `openWithDiagnostics` instead returns the owned `Handshake.Response`. `InvalidMaxPacketSize` and connection/setup errors are returned before a Client exists. | Not applicable; no Client has been returned. |
+| `send` | Request encoding, sequence validation, and allocation/registration failures before the application request is written. | A connection-writer error, including failure while writing an automatic synchronization barrier. |
+| `flush` | None after the Client has entered the method in the ready state. | Any writer flush error. |
+| `wait` | `InvalidCookie`, `MissingReply`, and request decoder errors. Decoder `OutOfMemory` leaves the raw reply queued for retry; other typed decode failures discard only that Cookie. X11 errors are returned in the response's `x11_error` variant, not as Client failures. | Errors from receiving/framing/routing packets, plus the `RepliesAfterFinalReply` protocol violation. |
+| `discard` | Invalid/consumed Cookies and allocation failure while preparing a discard. Discard abandons the Cookie; it does not cancel the server request. | No additional transport operation is performed. |
+| `waitEvent` | An already-queued event is transferred immediately. | Errors while flushing or receiving the stream. |
+| `close` | No error result; closing does not flush pending output. | Transitions to `closed` regardless of whether the prior state was `ready` or `failed`. |
+
+Transport writes, flushes, and Inbox receive errors are treated as fatal because
+the stream may be partially written or consumed. A `PacketTooLarge` error is
+fatal for the same reason: its fixed header has been consumed but its declared
+payload has not. The first fatal error is retained unchanged until `close()`;
+subsequent operations return that cause without touching the connection.
+After `close()`, they return `ClientClosed` instead.
+
+Typed request decoding occurs only after Inbox has completely framed and
+retained a packet. A non-allocation decoder error can therefore discard that
+Cookie while preserving the stream and other outstanding Cookies. An
+`OutOfMemory` decoder error leaves the packet available for a retry. A
+malformed X11 error decoder result likewise affects only its Cookie, because
+the fixed error packet has already been framed. A valid X11 error packet is
+delivered through the matching Cookie's response and does not fail the Client.
+The `RepliesAfterFinalReply` error remains fatal because it indicates that the
+server continued a multiple-response stream after its declared terminal reply.
+
 
 ## Current protocol scope
 
