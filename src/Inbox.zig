@@ -1251,6 +1251,21 @@ test "big-endian reply sequences are decoded correctly" {
     try std.testing.expectEqual(sequence, inbox.last_sequence_read);
 }
 
+test "big-endian X11 error sequences are decoded correctly" {
+    var inbox = Inbox.init(std.testing.allocator, .big);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    const bytes = makeError(@truncate(sequence), .big);
+    var reader = Reader.fixed(&bytes);
+    try inbox.receive(&reader);
+
+    const state = try inbox.status(sequence);
+    try std.testing.expect(std.meta.activeTag(state) == .packet);
+    try std.testing.expectEqual(PacketKind.x11_error, state.packet.kind);
+    try std.testing.expectEqual(sequence, inbox.last_sequence_read);
+}
+
 test "discard min-heap retires tombstones in sequence order" {
     var inbox = Inbox.init(std.testing.allocator, .little);
     defer inbox.deinit();

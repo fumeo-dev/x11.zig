@@ -90,9 +90,11 @@ var response = try client.wait(cookie);
 defer response.deinit();
 ```
 
-- `send()` validates the Client, encodes the request, validates its framing,
-  registers request state, and writes to the buffered connection writer. It
-  does not explicitly flush.
+- `send()` checks that the Client is ready, invokes the request-owned encoder
+  to produce the complete packet, registers request state, and writes the bytes
+  to the buffered connection writer. It does not explicitly flush. The request
+  declaration owns valid X11 framing; Client does not inspect encoded bytes or
+  perform runtime packet validation.
 - `flush()` sends buffered request bytes.
 - `wait(cookie)` validates the typed Cookie, receives and routes packets as
   necessary, and returns the matching typed reply, X11 error, no-reply success,
@@ -160,8 +162,10 @@ the distance from `last_sequence_expected`: reply-producing requests establish
 new references themselves, while a run of no-reply requests eventually needs a
 `GetInputFocus` request. At a distance of `0xfffd`, Client queues that ordinary
 single-reply barrier before another no-reply request; no request may be assigned
-once the distance reaches `0xffff`. Waiting for a no-reply or multiple-response
-request also queues the barrier when no later response/progress reference exists.
+once the distance reaches `0xffff`. Waiting for a no-reply request queues the
+barrier when no later response/progress reference exists. A multiple-response
+request without an `isFinalReply()` discriminator uses the same barrier; a
+request with that discriminator can wait for its terminal reply directly.
 
 `GetInputFocus` is not a special Inbox request. Client registers it as an
 ordinary single-reply request and immediately discards it. The Inbox therefore

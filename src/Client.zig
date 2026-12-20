@@ -138,7 +138,6 @@ pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
 
     try RequestType.encode(request, &encoded.writer, self.byte_order);
     const bytes = encoded.written();
-    try self.validateBytes(RequestType, bytes);
 
     const sequence = try self.registerRequest(RequestType);
     self.writeBytes(bytes) catch |err| return err;
@@ -360,30 +359,13 @@ fn needsWaitSync(
     sequence: u64,
 ) bool {
     return switch (RequestType.response_kind) {
-        .no_reply, .multiple => self.inbox.last_sequence_expected <= sequence,
+        .no_reply => self.inbox.last_sequence_expected <= sequence,
+        .multiple => if (comptime @hasDecl(RequestType, "isFinalReply"))
+            false
+        else
+            self.inbox.last_sequence_expected <= sequence,
         .single => false,
     };
-}
-
-fn validateBytes(
-    self: *const Client,
-    comptime RequestType: type,
-    bytes: []const u8,
-) !void {
-    if (bytes.len < 4 or bytes.len % 4 != 0) return error.InvalidRequestEncoding;
-    if (bytes[0] != RequestType.opcode) return error.InvalidRequestEncoding;
-
-    const words = bytes.len / 4;
-    if (words > std.math.maxInt(u16)) return error.BigRequestsUnsupported;
-
-    var reader: Io.Reader = .fixed(bytes[2..4]);
-    const encoded_words = try reader.takeInt(u16, self.byte_order);
-    if (encoded_words == 0) return error.BigRequestsUnsupported;
-    if (@as(usize, encoded_words) != words) return error.InvalidRequestEncoding;
-
-    if (self.setup.maximum_request_length) |maximum| {
-        if (words > @as(usize, maximum)) return error.RequestTooLarge;
-    }
 }
 
 fn registerRequest(self: *Client, comptime RequestType: type) !u64 {
@@ -498,21 +480,6 @@ fn testReplyRequestType(
     comptime kind: protocol.ResponseKind,
     comptime request_opcode: u8,
 ) type {
-    // Only multiple-response requests may declare isFinalReply.
-    if (kind == .multiple) return struct {
-        pub const opcode: u8 = request_opcode;
-        pub const response_kind: protocol.ResponseKind = kind;
-        pub const Reply = u8;
-
-        pub fn encode(_: @This(), _: *Writer, _: Endian) !void {}
-
-        pub const decode = decodeTestReply;
-
-        pub fn isFinalReply(_: Reply) bool {
-            return false;
-        }
-    };
-
     return struct {
         pub const opcode: u8 = request_opcode;
         pub const response_kind: protocol.ResponseKind = kind;
@@ -630,49 +597,6 @@ test "request registration reserves entries before queueing a discarded barrier"
     try std.testing.expectEqual(@as(usize, 0), client.inbox.entries.count());
 }
 
-test "outgoing request validation checks framing and negotiated limits" {
-    var client = initTestClient(std.testing.allocator);
-    defer deinitTestClient(&client);
-
-    const valid = [_]u8{ 200, 0, 1, 0 };
-    try client.validateBytes(TestSingleRequest, &valid);
-
-    var wrong_opcode = valid;
-    wrong_opcode[0] = 201;
-    try std.testing.expectError(
-        error.InvalidRequestEncoding,
-        client.validateBytes(TestSingleRequest, &wrong_opcode),
-    );
-
-    const unaligned = [_]u8{ 200, 0, 1, 0, 0 };
-    try std.testing.expectError(
-        error.InvalidRequestEncoding,
-        client.validateBytes(TestSingleRequest, &unaligned),
-    );
-
-    var wrong_length = valid;
-    wrong_length[2] = 2;
-    try std.testing.expectError(
-        error.InvalidRequestEncoding,
-        client.validateBytes(TestSingleRequest, &wrong_length),
-    );
-
-    var extended_length = valid;
-    extended_length[2] = 0;
-    extended_length[3] = 0;
-    try std.testing.expectError(
-        error.BigRequestsUnsupported,
-        client.validateBytes(TestSingleRequest, &extended_length),
-    );
-
-    client.setup.maximum_request_length = 1;
-    const too_large = [_]u8{ 200, 0, 2, 0, 1, 2, 3, 4 };
-    try std.testing.expectError(
-        error.RequestTooLarge,
-        client.validateBytes(TestSingleRequest, &too_large),
-    );
-}
-
 test "no-reply and multiple waits need a later response reference" {
     var client = initTestClient(std.testing.allocator);
     defer deinitTestClient(&client);
@@ -688,6 +612,9 @@ test "no-reply and multiple waits need a later response reference" {
     try std.testing.expect(client.needsWaitSync(TestMultipleRequest, multiple));
     _ = try client.inbox.registerRequest(.single);
     try std.testing.expect(!client.needsWaitSync(TestMultipleRequest, multiple));
+
+    const final_multiple = try client.inbox.registerRequest(.multiple);
+    try std.testing.expect(!client.needsWaitSync(TestFinalMultipleRequest, final_multiple));
 }
 
 fn makeClientTestPacket(
