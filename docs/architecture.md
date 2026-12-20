@@ -214,9 +214,20 @@ queued payloads before releasing each Deque's backing storage. `discard()`
 likewise releases the abandoned entry's queued responses.
 
 Replies and events share one ordered byte stream. `GenericEvent` has a
-variable-length payload and is framed using its length field. The client-selected
-byte order remains fixed for the lifetime of the connection; transferred Events
-retain it so they can be decoded after Client closes.
+variable-length payload and is framed using its length field. Before reading a
+variable-length payload or allocating its retained packet, Inbox checks the
+complete packet size (including the fixed 32-byte header) against
+`Client.OpenOptions.max_packet_size`. The 64 MiB default accommodates a raw
+3840x2160 32-bit pixel payload (about 31.6 MiB) with headroom. Applications
+that legitimately receive larger replies can raise it when opening the Client.
+Values below 32 bytes are rejected as `InvalidMaxPacketSize`. The same limit
+applies to replies and GenericEvent packets, including replies for discarded
+requests that would otherwise be drained without allocation. Oversized packet
+headers return `PacketTooLarge` before sequence state is advanced or payload
+bytes are read. This is a library safety limit, not an X11 protocol maximum.
+
+The client-selected byte order remains fixed for the lifetime of the connection;
+transferred Events retain it so they can be decoded after Client closes.
 
 ## Ownership and lifetime
 
@@ -251,9 +262,12 @@ Failures fall into different categories:
 3. **Transport and packet-framing errors** can leave the stream partially
    consumed. The Client records the first such failure and rejects later
    operations.
-4. **Handshake failures** retain the server's reason in `Handshake.Response`,
-   but `Client.open()` currently maps non-success statuses to generic errors.
-   Preserving that diagnostic through the high-level API is an open issue.
+4. **Handshake failures** preserve the server's reason through
+   `Client.openWithDiagnostics()`; the legacy open methods still map
+   non-success statuses to their established generic errors.
+5. **Oversized packet headers** return `PacketTooLarge` before payload reads or
+   allocations. Because the fixed header has already been consumed, Client
+   treats this framing error as fatal to the connection.
 
 The public Client methods use inferred error sets and the sticky failure field
 is `?anyerror`. Whether named public error sets improve usability is an open

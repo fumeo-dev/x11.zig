@@ -13,6 +13,9 @@ const Endian = std.builtin.Endian;
 const Io = std.Io;
 const Reader = Io.Reader;
 
+/// Default maximum size of one complete server packet, including its 32-byte header.
+pub const default_max_packet_size: usize = 64 * 1024 * 1024;
+
 /// The expected response cardinality for an application request.
 pub const RequestKind = enum {
     no_reply,
@@ -103,6 +106,7 @@ const Entry = struct {
 
 allocator: Allocator,
 byte_order: Endian,
+max_packet_size: usize,
 
 /// Highest request sequence assigned by this Inbox.
 last_sequence_sent: u64 = 0,
@@ -136,11 +140,23 @@ events: std.Deque(Event) = .empty,
 const synchronization_threshold: u64 = 0xfffd;
 const maximum_unread_sequence_distance: u64 = 0xffff;
 
-/// Creates an empty Inbox. The allocator is borrowed and must outlive it.
+/// Creates an empty Inbox with the default complete-packet size limit.
+/// The allocator is borrowed and must outlive it.
 pub fn init(allocator: Allocator, byte_order: Endian) Inbox {
+    return initWithMaxPacketSize(allocator, byte_order, default_max_packet_size);
+}
+
+/// Creates an empty Inbox with a caller-selected complete-packet size limit.
+/// The limit includes the fixed 32-byte packet header.
+pub fn initWithMaxPacketSize(
+    allocator: Allocator,
+    byte_order: Endian,
+    max_packet_size: usize,
+) Inbox {
     return .{
         .allocator = allocator,
         .byte_order = byte_order,
+        .max_packet_size = max_packet_size,
     };
 }
 
@@ -251,6 +267,9 @@ fn readHeader(self: *Inbox, reader: *Reader) !Header {
     const has_sequence = kind != .event or response_type != 11;
     const has_length = kind == .reply or (kind == .event and response_type == 35);
     const extra_len = try extraLength(&bytes, has_length, self.byte_order);
+    const packet_len = try totalLength(extra_len);
+    if (packet_len > self.max_packet_size) return error.PacketTooLarge;
+
     const sequence: ?u64 = if (has_sequence)
         try self.reconstructSequence(readU16(&bytes, 2, self.byte_order))
     else
@@ -589,6 +608,36 @@ fn writeU16(bytes: []u8, offset: usize, value: u16, byte_order: Endian) void {
             bytes[offset + 1] = @truncate(value);
         },
     }
+}
+
+fn writeU32(bytes: []u8, offset: usize, value: u32, byte_order: Endian) void {
+    switch (byte_order) {
+        .little => {
+            bytes[offset] = @truncate(value);
+            bytes[offset + 1] = @truncate(value >> 8);
+            bytes[offset + 2] = @truncate(value >> 16);
+            bytes[offset + 3] = @truncate(value >> 24);
+        },
+        .big => {
+            bytes[offset] = @truncate(value >> 24);
+            bytes[offset + 1] = @truncate(value >> 16);
+            bytes[offset + 2] = @truncate(value >> 8);
+            bytes[offset + 3] = @truncate(value);
+        },
+    }
+}
+
+fn makeVariablePacketHeader(
+    response_type: u8,
+    sequence: u16,
+    length_words: u32,
+    byte_order: Endian,
+) [32]u8 {
+    var bytes: [32]u8 = @splat(0);
+    bytes[0] = response_type;
+    writeU16(bytes[0..], 2, sequence, byte_order);
+    writeU32(bytes[0..], 4, length_words, byte_order);
+    return bytes;
 }
 
 fn enqueueEventWithAllocator(allocator: Allocator) !void {
@@ -1439,6 +1488,96 @@ test "a reply-bearing request is rejected after the sequence window is ambiguous
         error.SynchronizationRequired,
         inbox.registerRequest(.single),
     );
+}
+
+test "reply packet limit accepts the configured boundary in both byte orders" {
+    for ([_]Endian{ .little, .big }) |byte_order| {
+        var inbox = Inbox.initWithMaxPacketSize(std.testing.allocator, byte_order, 36);
+        defer inbox.deinit();
+
+        const sequence = try inbox.registerRequest(.single);
+        const header = makeVariablePacketHeader(1, @truncate(sequence), 1, byte_order);
+        var bytes: [36]u8 = @splat(0);
+        @memcpy(bytes[0..32], &header);
+        bytes[32] = 0xde;
+        bytes[33] = 0xad;
+        bytes[34] = 0xbe;
+        bytes[35] = 0xef;
+
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+
+        const state = try inbox.status(sequence);
+        try std.testing.expect(std.meta.activeTag(state) == .packet);
+        try std.testing.expectEqual(@as(usize, 36), state.packet.bytes.len);
+        try std.testing.expectEqualSlices(u8, &.{ 0xde, 0xad, 0xbe, 0xef }, state.packet.bytes[32..]);
+    }
+}
+
+test "oversized reply is rejected from its header before reading the payload" {
+    for ([_]Endian{ .little, .big }) |byte_order| {
+        var inbox = Inbox.initWithMaxPacketSize(std.testing.allocator, byte_order, 36);
+        defer inbox.deinit();
+
+        const sequence = try inbox.registerRequest(.single);
+        const header = makeVariablePacketHeader(1, @truncate(sequence), 2, byte_order);
+        var reader = Reader.fixed(&header);
+
+        try std.testing.expectError(error.PacketTooLarge, inbox.receive(&reader));
+        try std.testing.expectEqual(@as(u64, 0), inbox.last_sequence_read);
+    }
+}
+
+test "GenericEvent packet limit accepts the configured boundary in both byte orders" {
+    for ([_]Endian{ .little, .big }) |byte_order| {
+        var inbox = Inbox.initWithMaxPacketSize(std.testing.allocator, byte_order, 36);
+        defer inbox.deinit();
+
+        const sequence = try inbox.registerRequest(.no_reply);
+        const header = makeVariablePacketHeader(35, @truncate(sequence), 1, byte_order);
+        var bytes: [36]u8 = @splat(0);
+        @memcpy(bytes[0..32], &header);
+        bytes[32] = 0xde;
+        bytes[33] = 0xad;
+        bytes[34] = 0xbe;
+        bytes[35] = 0xef;
+
+        var reader = Reader.fixed(&bytes);
+        try inbox.receive(&reader);
+
+        var event = inbox.popEvent().?;
+        defer event.deinit();
+        try std.testing.expectEqual(@as(usize, 36), event.bytes.len);
+        try std.testing.expectEqual(@as(u8, 0xef), event.bytes[35]);
+    }
+}
+
+test "oversized GenericEvent is rejected from its header before reading the payload" {
+    for ([_]Endian{ .little, .big }) |byte_order| {
+        var inbox = Inbox.initWithMaxPacketSize(std.testing.allocator, byte_order, 36);
+        defer inbox.deinit();
+
+        const sequence = try inbox.registerRequest(.no_reply);
+        const header = makeVariablePacketHeader(35, @truncate(sequence), 2, byte_order);
+        var reader = Reader.fixed(&header);
+
+        try std.testing.expectError(error.PacketTooLarge, inbox.receive(&reader));
+        try std.testing.expectEqual(@as(u64, 0), inbox.last_sequence_read);
+        try std.testing.expectEqual(@as(usize, 0), inbox.events.len);
+    }
+}
+
+test "oversized discarded reply is rejected even though it would not be allocated" {
+    var inbox = Inbox.initWithMaxPacketSize(std.testing.allocator, .little, 36);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    try inbox.discard(sequence);
+    const header = makeVariablePacketHeader(1, @truncate(sequence), 2, .little);
+    var reader = Reader.fixed(&header);
+
+    try std.testing.expectError(error.PacketTooLarge, inbox.receive(&reader));
+    try std.testing.expect(inbox.entries.contains(sequence));
 }
 
 test "truncated packet is rejected" {
