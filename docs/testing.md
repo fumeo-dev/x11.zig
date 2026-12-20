@@ -56,6 +56,10 @@ The core unit suite exercises:
 - Core request/event declarations: byte encoding and typed decoding.
 - `ValueList` and window-attribute requests: mask construction, omitted fields,
   explicit zero values, typed value ordering, and both byte orders.
+- `QueryExtension` and Client extension state: padded request names, present
+  and absent replies, both byte orders, malformed replies, prefetch/cache
+  resolution, foreign metadata rejection, negotiated-opcode submission,
+  GenericEvent identification, and outgoing request-size checks.
 
 `Connection` and `Display` have comparatively little or no module-local unit
 test coverage. That is a gap to address with deterministic I/O fixtures where

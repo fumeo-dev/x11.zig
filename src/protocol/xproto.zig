@@ -24,6 +24,7 @@ pub const GetGeometry = @import("xproto/requests/GetGeometry.zig").GetGeometry;
 pub const MapWindow = @import("xproto/requests/MapWindow.zig").MapWindow;
 pub const CreateWindow = @import("xproto/requests/CreateWindow.zig").CreateWindow;
 pub const ChangeWindowAttributes = @import("xproto/requests/ChangeWindowAttributes.zig").ChangeWindowAttributes;
+pub const QueryExtension = @import("xproto/requests/QueryExtension.zig").QueryExtension;
 
 pub const Expose = @import("xproto/events/Expose.zig").Expose;
 pub const KeyPress = @import("xproto/events/KeyPress.zig").KeyPress;

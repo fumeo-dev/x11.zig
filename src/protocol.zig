@@ -5,6 +5,9 @@ const std = @import("std");
 /// Core X11 protocol declarations, exported from one flat namespace.
 pub const xproto = @import("protocol/xproto.zig");
 
+/// Extension protocol declarations, grouped by extension name.
+pub const extensions = @import("protocol/extensions.zig");
+
 /// Describes how many successful responses a request produces.
 pub const ResponseKind = enum {
     /// The request produces no reply; completion is established by sequence progress.
@@ -16,6 +19,35 @@ pub const ResponseKind = enum {
     /// The request may produce multiple replies before it completes.
     multiple,
 };
+
+/// Writes the common four-byte extension request header.
+///
+/// Use this only for extensions whose protocol specifies the conventional
+/// major-opcode, minor-opcode, CARD16-length header. Unusual extensions retain
+/// full control through their request-owned encoder.
+pub fn writeExtensionRequestHeader(
+    writer: *std.Io.Writer,
+    major_opcode: u8,
+    minor_opcode: u8,
+    request_length: u16,
+    byte_order: std.builtin.Endian,
+) !void {
+    try writer.writeByte(major_opcode);
+    try writer.writeByte(minor_opcode);
+    try writer.writeInt(u16, request_length, byte_order);
+}
+
+test "writes the common extension request header in both byte orders" {
+    var little_bytes: [4]u8 = undefined;
+    var little_writer = std.Io.Writer.fixed(&little_bytes);
+    try writeExtensionRequestHeader(&little_writer, 201, 7, 2, .little);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 201, 7, 2, 0 }, little_writer.buffered());
+
+    var big_bytes: [4]u8 = undefined;
+    var big_writer = std.Io.Writer.fixed(&big_bytes);
+    try writeExtensionRequestHeader(&big_writer, 201, 7, 2, .big);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 201, 7, 0, 2 }, big_writer.buffered());
+}
 
 /// A decoded X11 protocol error.
 ///
@@ -115,7 +147,11 @@ pub fn Response(comptime Reply: type, comptime kind: ResponseKind) type {
 
 /// Returns the response type associated with a request declaration.
 pub fn ResponseFor(comptime Request: type) type {
-    validateRequest(Request);
+    if (@hasDecl(Request, "Extension")) {
+        validateExtensionRequest(Request);
+    } else {
+        validateRequest(Request);
+    }
     return Response(Request.Reply, Request.response_kind);
 }
 
@@ -159,6 +195,91 @@ pub fn validateRequest(comptime Request: type) void {
     if (@hasDecl(Request, "isFinalReply") and Request.response_kind != .multiple) {
         @compileError("`isFinalReply` is only valid for multiple-response requests");
     }
+}
+
+/// Validates a static, case-sensitive X11 extension descriptor.
+pub fn validateExtension(comptime Extension: type) void {
+    if (@typeInfo(Extension) != .@"struct") {
+        @compileError("extension descriptor must be a struct type");
+    }
+    if (!@hasDecl(Extension, "name")) {
+        @compileError("extension descriptor is missing its static `name`");
+    }
+
+    const name: []const u8 = Extension.name;
+    if (name.len == 0) @compileError("extension name must not be empty");
+    if (name.len > @as(usize, std.math.maxInt(u16))) {
+        @compileError("extension name must fit the QueryExtension CARD16 length");
+    }
+}
+
+/// Checks the compile-time shape of an extension request declaration.
+///
+/// Extension request encoders receive the negotiated major opcode before the
+/// writer and byte order, and remain responsible for the complete packet.
+pub fn validateExtensionRequest(comptime Request: type) void {
+    if (!@hasDecl(Request, "Extension")) {
+        @compileError("extension request is missing its `Extension` descriptor");
+    }
+    validateExtension(Request.Extension);
+
+    if (!@hasDecl(Request, "response_kind")) {
+        @compileError("extension request is missing `response_kind`");
+    }
+    if (@TypeOf(Request.response_kind) != ResponseKind) {
+        @compileError("extension request `response_kind` must be protocol.ResponseKind");
+    }
+    if (!@hasDecl(Request, "Reply")) {
+        @compileError("extension request is missing its nested `Reply` type");
+    }
+    if (!@hasDecl(Request, "encode")) {
+        @compileError("extension request is missing `encode`");
+    }
+
+    if (Request.response_kind == .no_reply) {
+        if (Request.Reply != void) {
+            @compileError("no-reply extension requests must declare Reply = void");
+        }
+        if (@hasDecl(Request, "decode")) {
+            @compileError("no-reply extension requests must not declare `decode`");
+        }
+    } else {
+        if (Request.Reply == void) {
+            @compileError("reply-bearing extension requests must declare a non-void Reply");
+        }
+        if (!@hasDecl(Request, "decode")) {
+            @compileError("reply-bearing extension requests must declare `decode`");
+        }
+    }
+
+    if (@hasDecl(Request, "isFinalReply") and Request.response_kind != .multiple) {
+        @compileError("`isFinalReply` is only valid for multiple-response extension requests");
+    }
+}
+
+test "extension request contract specializes typed responses" {
+    const TestExtension = struct {
+        pub const name = "TEST";
+    };
+    const TestRequest = struct {
+        pub const Extension = TestExtension;
+        pub const response_kind: ResponseKind = .single;
+        pub const Reply = u8;
+
+        pub fn encode(_: @This(), _: u8, _: *std.Io.Writer, _: std.builtin.Endian) !void {}
+        pub fn decode(_: std.mem.Allocator, _: []const u8, _: std.builtin.Endian) !Reply {
+            return 1;
+        }
+    };
+
+    validateExtensionRequest(TestRequest);
+    const TestResponse = ResponseFor(TestRequest);
+    var response: TestResponse = .{
+        .allocator = std.testing.allocator,
+        .result = .{ .reply = 7 },
+    };
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u8, 7), response.result.reply);
 }
 
 test "response result variants specialize by response kind" {

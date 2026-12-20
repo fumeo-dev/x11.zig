@@ -27,18 +27,122 @@ const Lifecycle = union(enum) {
     closed,
 };
 
+const ExtensionMetadata = struct {
+    major_opcode: u8,
+    first_event: u8,
+    first_error: u8,
+};
+
+const ExtensionResolution = union(enum) {
+    absent,
+    present: ExtensionMetadata,
+};
+
+const ExtensionLookup = union(enum) {
+    pending: Cookie(xproto.QueryExtension),
+    resolved: ExtensionResolution,
+};
+
+const ExtensionLookupEntry = struct {
+    /// Borrowed from the static extension descriptor.
+    name: []const u8,
+    lookup: ExtensionLookup,
+};
+
 /// A request-specific, copyable handle to one request sent by a Client.
 ///
 /// The upper 64 bits identify the originating Client and the lower 64 bits
 /// contain the full request sequence assigned by the Inbox.
 pub fn Cookie(comptime RequestType: type) type {
-    protocol.validateRequest(RequestType);
+    if (@hasDecl(RequestType, "Extension")) {
+        protocol.validateExtensionRequest(RequestType);
+    } else {
+        protocol.validateRequest(RequestType);
+    }
 
     return enum(u128) {
         _,
 
         pub const Request = RequestType;
         pub const Response = protocol.ResponseFor(RequestType);
+    };
+}
+
+/// Copyable negotiated metadata for one extension on one Client.
+///
+/// The value is opaque. Its descriptor type prevents mixing extension
+/// declarations, while its embedded Client identity prevents accidental
+/// cross-connection use. It is not a security capability.
+pub fn ExtensionInfo(comptime Extension: type) type {
+    protocol.validateExtension(Extension);
+
+    return enum(u128) {
+        _,
+
+        pub const Descriptor = Extension;
+
+        pub fn majorOpcode(self: @This()) u8 {
+            return @truncate(@as(u128, @backingInt(self)) >> 16);
+        }
+
+        pub fn firstEvent(self: @This()) u8 {
+            return @truncate(@as(u128, @backingInt(self)) >> 8);
+        }
+
+        pub fn firstError(self: @This()) u8 {
+            return @truncate(@as(u128, @backingInt(self)));
+        }
+
+        /// Converts an extension event offset to its wire response code.
+        /// Returns null when the extension has no event base or the code
+        /// would collide with GenericEvent / the send-event flag bit.
+        pub fn eventCode(self: @This(), offset: u8) ?u8 {
+            const base = self.firstEvent();
+            if (base == 0) return null;
+            const code = @as(u16, base) + offset;
+            if (code > 0x7f or code == 35) return null;
+            return @as(u8, @intCast(code));
+        }
+
+        /// Returns the extension-relative offset of an ordinary event code.
+        /// `response_type` may include the high send-event flag bit.
+        pub fn eventOffset(self: @This(), response_type: u8) ?u8 {
+            const code = response_type & 0x7f;
+            const base = self.firstEvent();
+            if (base == 0 or code == 35 or code < base) return null;
+            return code - base;
+        }
+
+        /// Converts an extension error offset to its wire error code.
+        pub fn errorCode(self: @This(), offset: u8) ?u8 {
+            const base = self.firstError();
+            if (base == 0) return null;
+            const code = @as(u16, base) + offset;
+            if (code > @as(u16, std.math.maxInt(u8))) return null;
+            return @as(u8, @intCast(code));
+        }
+
+        /// Returns a candidate extension-relative error offset. Callers still
+        /// decide whether that offset is a known error; unknown raw codes are
+        /// retained by `protocol.X11Error`.
+        pub fn errorOffset(self: @This(), code: u8) ?u8 {
+            const base = self.firstError();
+            if (base == 0 or code < base) return null;
+            return code - base;
+        }
+
+        /// Identifies a GenericEvent packet belonging to this extension and
+        /// returns its 16-bit extension event type. Inbox owns packet framing.
+        pub fn genericEventType(
+            self: @This(),
+            bytes: []const u8,
+            byte_order: Endian,
+        ) !?u16 {
+            if (bytes.len < 32) return error.InvalidPacket;
+            if ((bytes[0] & 0x7f) != 35 or bytes[1] != self.majorOpcode()) return null;
+            var reader: Io.Reader = .fixed(bytes[8..10]);
+            return try reader.takeInt(u16, byte_order);
+        }
     };
 }
 
@@ -82,6 +186,7 @@ byte_order: Endian,
 connection: Connection,
 setup: Handshake.Response,
 inbox: Inbox,
+extension_lookups: std.ArrayList(ExtensionLookupEntry) = .empty,
 lifecycle: Lifecycle = .ready,
 
 /// Opens and initializes an X11 client session using native byte order.
@@ -208,6 +313,7 @@ fn fail(self: *Client, err: anyerror) void {
 /// Responses no longer depend on the Inbox or setup data.
 fn deinitOwnedState(self: *Client) void {
     self.inbox.deinit();
+    self.extension_lookups.deinit(self.allocator);
     self.setup.deinit();
 }
 
@@ -227,11 +333,129 @@ pub fn send(self: *Client, request: anytype) !Cookie(@TypeOf(request)) {
 
     try RequestType.encode(request, &encoded.writer, self.byte_order);
     const bytes = encoded.written();
+    try self.validateRequestSize(bytes);
 
     const sequence = try self.registerRequest(RequestType);
     self.writeBytes(bytes) catch |err| return err;
 
     return makeCookie(RequestType, self.client_id, sequence);
+}
+
+/// Queues QueryExtension without waiting. Repeated prefetches of the same
+/// case-sensitive name share the existing pending or resolved lookup.
+pub fn prefetchExtension(self: *Client, comptime Extension: type) !void {
+    protocol.validateExtension(Extension);
+    try self.checkReady();
+    if (self.findExtensionLookup(Extension.name) != null) return;
+
+    // Reserve before send(): after the request is registered and queued, the
+    // pending Cookie must have a cache entry that Client.close() can release.
+    try self.extension_lookups.ensureUnusedCapacity(self.allocator, 1);
+    const cookie = try self.send(xproto.QueryExtension{ .name = Extension.name });
+    self.extension_lookups.appendAssumeCapacity(.{
+        .name = Extension.name,
+        .lookup = .{ .pending = cookie },
+    });
+}
+
+/// Resolves a cached or newly queried extension. Returns null when the
+/// server reports that the extension is absent; pending prefetches are waited.
+pub fn extensionInfo(
+    self: *Client,
+    comptime Extension: type,
+) !?ExtensionInfo(Extension) {
+    protocol.validateExtension(Extension);
+    try self.checkReady();
+    try self.prefetchExtension(Extension);
+
+    const index = self.findExtensionLookup(Extension.name) orelse unreachable;
+    switch (self.extension_lookups.items[index].lookup) {
+        .resolved => |resolution| return switch (resolution) {
+            .absent => null,
+            .present => |metadata| makeExtensionInfo(Extension, self.client_id, metadata),
+        },
+        .pending => |cookie| {
+            var response = self.wait(cookie) catch |err| {
+                if (err != error.OutOfMemory) self.removeExtensionLookup(index);
+                return err;
+            };
+            defer response.deinit();
+
+            const resolution: ExtensionResolution = switch (response.result) {
+                .reply => |reply| if (reply.present)
+                    .{ .present = .{
+                        .major_opcode = reply.major_opcode,
+                        .first_event = reply.first_event,
+                        .first_error = reply.first_error,
+                    } }
+                else
+                    .absent,
+                .x11_error => {
+                    self.removeExtensionLookup(index);
+                    return error.ExtensionQueryFailed;
+                },
+            };
+
+            self.extension_lookups.items[index].lookup = .{ .resolved = resolution };
+            return switch (resolution) {
+                .absent => null,
+                .present => |metadata| makeExtensionInfo(Extension, self.client_id, metadata),
+            };
+        },
+    }
+}
+
+/// Encodes and queues a typed extension request using the server-assigned
+/// major opcode. The extension declaration still owns the complete packet.
+pub fn sendExtension(
+    self: *Client,
+    info: anytype,
+    request: anytype,
+) !Cookie(@TypeOf(request)) {
+    try self.checkReady();
+
+    const RequestType = @TypeOf(request);
+    protocol.validateExtensionRequest(RequestType);
+    if (comptime @TypeOf(info) != ExtensionInfo(RequestType.Extension)) {
+        return error.ExtensionMismatch;
+    }
+
+    const info_raw: u128 = @backingInt(info);
+    const info_client_id: u64 = @truncate(info_raw >> 64);
+    if (info_client_id != self.client_id) return error.ForeignExtensionInfo;
+
+    const index = self.findExtensionLookup(RequestType.Extension.name) orelse {
+        return error.InvalidExtensionInfo;
+    };
+    const metadata = switch (self.extension_lookups.items[index].lookup) {
+        .pending => return error.ExtensionNotReady,
+        .resolved => |resolution| switch (resolution) {
+            .absent => return error.ExtensionNotPresent,
+            .present => |cached| cached,
+        },
+    };
+    const supplied = extensionMetadataFromInfo(info);
+    if (!std.meta.eql(metadata, supplied)) return error.InvalidExtensionInfo;
+
+    var encoded: Writer.Allocating = .init(self.allocator);
+    defer encoded.deinit();
+    try RequestType.encode(request, metadata.major_opcode, &encoded.writer, self.byte_order);
+    const bytes = encoded.written();
+    try self.validateRequestSize(bytes);
+
+    const sequence = try self.registerRequest(RequestType);
+    self.writeBytes(bytes) catch |err| return err;
+    return makeCookie(RequestType, self.client_id, sequence);
+}
+
+/// Checks the complete request buffer without interpreting its header.
+/// X11's setup maximum is expressed in four-byte words.
+fn validateRequestSize(self: *const Client, bytes: []const u8) !void {
+    if (bytes.len < 4 or bytes.len % 4 != 0) return error.InvalidRequestLength;
+    const maximum_words = self.setup.maximum_request_length orelse {
+        return error.MissingMaximumRequestLength;
+    };
+    if (bytes.len / 4 > maximum_words) return error.RequestTooLarge;
 }
 
 /// Flushes all queued requests to the X server.
@@ -385,6 +609,42 @@ pub fn waitEvent(self: *Client) !Event {
         try self.receive();
         if (self.inbox.popEvent()) |event| return event;
     }
+}
+
+fn findExtensionLookup(self: *const Client, name: []const u8) ?usize {
+    for (self.extension_lookups.items, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.name, name)) return index;
+    }
+    return null;
+}
+
+fn removeExtensionLookup(self: *Client, index: usize) void {
+    const last_index = self.extension_lookups.items.len - 1;
+    if (index != last_index) {
+        self.extension_lookups.items[index] = self.extension_lookups.items[last_index];
+    }
+    self.extension_lookups.items.len = last_index;
+}
+
+fn makeExtensionInfo(
+    comptime Extension: type,
+    client_id: u64,
+    metadata: ExtensionMetadata,
+) ExtensionInfo(Extension) {
+    const value = (@as(u128, client_id) << 64) |
+        (@as(u128, metadata.major_opcode) << 16) |
+        (@as(u128, metadata.first_event) << 8) |
+        metadata.first_error;
+    return @fromBackingInt(value);
+}
+
+fn extensionMetadataFromInfo(info: anytype) ExtensionMetadata {
+    const value: u128 = @backingInt(info);
+    return .{
+        .major_opcode = @truncate(value >> 16),
+        .first_event = @truncate(value >> 8),
+        .first_error = @truncate(value),
+    };
 }
 
 fn newClientId() !u64 {
@@ -677,6 +937,7 @@ fn initTestClient(allocator: Allocator) Client {
         .setup = .{
             .allocator = allocator,
             .status = .success,
+            .maximum_request_length = std.math.maxInt(u16),
         },
         .inbox = Inbox.init(allocator, .little),
     };
@@ -1244,4 +1505,261 @@ test "Client rejects already-buffered replies after a final multiple reply" {
 
     try std.testing.expectError(error.RepliesAfterFinalReply, client.wait(cookie));
     try std.testing.expectError(error.RepliesAfterFinalReply, client.checkReady());
+}
+
+const ClientTestExtension = struct {
+    pub const name = "TEST";
+};
+const ClientTestMissingExtension = struct {
+    pub const name = "MISSING";
+};
+const ClientTestOtherExtension = struct {
+    pub const name = "OTHER";
+};
+
+const ClientTestExtensionRequest = struct {
+    value: u32,
+
+    pub const Extension = ClientTestExtension;
+    pub const response_kind: protocol.ResponseKind = .single;
+    pub const Reply = u8;
+
+    pub fn encode(self: @This(), major_opcode: u8, writer: *Writer, byte_order: Endian) !void {
+        try protocol.writeExtensionRequestHeader(writer, major_opcode, 7, 2, byte_order);
+        try writer.writeInt(u32, self.value, byte_order);
+    }
+
+    pub const decode = decodeTestReply;
+};
+
+const ClientTestShortExtensionRequest = struct {
+    pub const Extension = ClientTestExtension;
+    pub const response_kind: protocol.ResponseKind = .no_reply;
+    pub const Reply = void;
+
+    pub fn encode(_: @This(), _: u8, writer: *Writer, _: Endian) !void {
+        try writer.writeAll(&[_]u8{ 201, 7, 2, 0, 0 });
+    }
+};
+
+const ClientTestShortRequest = struct {
+    pub const opcode: u8 = 210;
+    pub const response_kind: protocol.ResponseKind = .no_reply;
+    pub const Reply = void;
+
+    pub fn encode(_: @This(), writer: *Writer, _: Endian) !void {
+        try writer.writeAll(&[_]u8{ 210, 0, 0 });
+    }
+};
+
+const ClientTestOversizedRequest = struct {
+    pub const opcode: u8 = 211;
+    pub const response_kind: protocol.ResponseKind = .no_reply;
+    pub const Reply = void;
+
+    pub fn encode(_: @This(), writer: *Writer, _: Endian) !void {
+        try writer.splatByteAll(0, 8);
+    }
+};
+
+fn makeQueryExtensionReply(
+    sequence: u16,
+    present: bool,
+    major_opcode: u8,
+    first_event: u8,
+    first_error: u8,
+    byte_order: Endian,
+) [32]u8 {
+    var bytes: [32]u8 = @splat(0);
+    bytes[0] = 1;
+    switch (byte_order) {
+        .little => {
+            bytes[2] = @truncate(sequence);
+            bytes[3] = @truncate(sequence >> 8);
+        },
+        .big => {
+            bytes[2] = @truncate(sequence >> 8);
+            bytes[3] = @truncate(sequence);
+        },
+    }
+    bytes[8] = @intFromBool(present);
+    bytes[9] = major_opcode;
+    bytes[10] = first_event;
+    bytes[11] = first_error;
+    return bytes;
+}
+
+test "ExtensionInfo maps dynamic event/error bases and identifies GenericEvent" {
+    const metadata = ExtensionMetadata{
+        .major_opcode = 201,
+        .first_event = 70,
+        .first_error = 150,
+    };
+    const info = makeExtensionInfo(ClientTestExtension, 7, metadata);
+
+    try std.testing.expectEqual(@as(u8, 201), info.majorOpcode());
+    try std.testing.expectEqual(@as(u8, 70), info.firstEvent());
+    try std.testing.expectEqual(@as(u8, 150), info.firstError());
+    try std.testing.expectEqual(@as(?u8, 70), info.eventCode(0));
+    try std.testing.expectEqual(@as(?u8, 0), info.eventOffset(70));
+    try std.testing.expectEqual(@as(?u8, 0), info.eventOffset(0x80 | 70));
+    try std.testing.expectEqual(@as(?u8, null), info.eventOffset(35));
+    try std.testing.expectEqual(@as(?u8, null), info.eventCode(58));
+    try std.testing.expectEqual(@as(?u8, 151), info.errorCode(1));
+    try std.testing.expectEqual(@as(?u8, 1), info.errorOffset(151));
+    try std.testing.expectEqual(@as(?u8, null), info.errorOffset(149));
+
+    var generic: [32]u8 = @splat(0);
+    generic[0] = 35;
+    generic[1] = 201;
+    generic[8] = 0x34;
+    generic[9] = 0x12;
+    try std.testing.expectEqual(@as(?u16, 0x1234), try info.genericEventType(&generic, .little));
+    generic[8] = 0x12;
+    generic[9] = 0x34;
+    try std.testing.expectEqual(@as(?u16, 0x1234), try info.genericEventType(&generic, .big));
+    generic[1] = 200;
+    try std.testing.expectEqual(@as(?u16, null), try info.genericEventType(&generic, .little));
+    generic[1] = 201;
+    generic[0] = 2;
+    try std.testing.expectEqual(@as(?u16, null), try info.genericEventType(&generic, .little));
+
+    var unknown_error: [32]u8 = @splat(0);
+    unknown_error[1] = 250;
+    const decoded = try protocol.X11Error.decode(&unknown_error, .little);
+    try std.testing.expectEqual(@as(u8, 250), decoded.code);
+}
+
+test "extension prefetch caches present and absent results and sendExtension uses negotiated opcode" {
+    var pair = try initTestConnection(std.testing.allocator);
+    defer pair.peer.close(std.testing.io);
+
+    var client = initTestClient(std.testing.allocator);
+    client.connection = pair.connection;
+    defer client.close();
+
+    const peer_stream = Io.net.Stream{ .socket = pair.peer };
+    var peer_read_buffer: [64]u8 = undefined;
+    var peer_reader = peer_stream.reader(std.testing.io, &peer_read_buffer);
+    var peer_write_buffer: [64]u8 = undefined;
+    var peer_writer = peer_stream.writer(std.testing.io, &peer_write_buffer);
+
+    try client.prefetchExtension(ClientTestExtension);
+    try client.prefetchExtension(ClientTestExtension);
+    try client.prefetchExtension(ClientTestMissingExtension);
+    try client.flush();
+
+    var query_bytes: [28]u8 = undefined;
+    try peer_reader.interface.readSliceAll(&query_bytes);
+    const expected_queries = [_]u8{
+        98,  0,   3,   0, 4, 0, 0, 0, 'T', 'E', 'S', 'T',
+        98,  0,   4,   0, 7, 0, 0, 0, 'M', 'I', 'S', 'S',
+        'I', 'N', 'G', 0,
+    };
+    try std.testing.expectEqualSlices(u8, &expected_queries, &query_bytes);
+
+    const first_reply = makeQueryExtensionReply(1, true, 201, 70, 150, .little);
+    const second_reply = makeQueryExtensionReply(2, false, 0, 0, 0, .little);
+    try peer_writer.interface.writeAll(&first_reply);
+    try peer_writer.interface.writeAll(&second_reply);
+    try peer_writer.interface.flush();
+
+    const info = (try client.extensionInfo(ClientTestExtension)) orelse return error.ExtensionUnexpectedlyAbsent;
+    try std.testing.expectEqual(@as(u8, 201), info.majorOpcode());
+    const cached_info = (try client.extensionInfo(ClientTestExtension)) orelse return error.ExtensionUnexpectedlyAbsent;
+    try std.testing.expectEqual(info.majorOpcode(), cached_info.majorOpcode());
+    try std.testing.expect(client.findExtensionLookup("test") == null);
+    try std.testing.expect((try client.extensionInfo(ClientTestMissingExtension)) == null);
+    try std.testing.expect((try client.extensionInfo(ClientTestMissingExtension)) == null);
+
+    const cookie = try client.sendExtension(info, ClientTestExtensionRequest{ .value = 0x11223344 });
+    try client.flush();
+
+    var extension_request: [8]u8 = undefined;
+    try peer_reader.interface.readSliceAll(&extension_request);
+    try std.testing.expectEqualSlices(
+        u8,
+        &[_]u8{ 201, 7, 2, 0, 0x44, 0x33, 0x22, 0x11 },
+        &extension_request,
+    );
+
+    const extension_reply = makeClientTestPacket(1, 3, 0x5a);
+    try peer_writer.interface.writeAll(&extension_reply);
+    try peer_writer.interface.flush();
+
+    var response = try client.wait(cookie);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u8, 0x5a), response.result.reply);
+}
+
+test "extension lookup reserves cache capacity before registering its query" {
+    var failing_allocator = std.testing.FailingAllocator.init(
+        std.testing.allocator,
+        .{ .fail_index = 0 },
+    );
+    var client = initTestClient(failing_allocator.allocator());
+    defer deinitTestClient(&client);
+
+    try std.testing.expectError(error.OutOfMemory, client.prefetchExtension(ClientTestExtension));
+    try std.testing.expectEqual(@as(usize, 0), client.inbox.entries.count());
+    try std.testing.expectEqual(@as(usize, 0), client.extension_lookups.items.len);
+}
+
+test "sendExtension rejects foreign, mismatched, absent, and unresolved metadata before registration" {
+    var client = initTestClient(std.testing.allocator);
+    defer deinitTestClient(&client);
+
+    const metadata = ExtensionMetadata{
+        .major_opcode = 201,
+        .first_event = 70,
+        .first_error = 150,
+    };
+    const foreign = makeExtensionInfo(ClientTestExtension, 2, metadata);
+    try std.testing.expectError(
+        error.ForeignExtensionInfo,
+        client.sendExtension(foreign, ClientTestExtensionRequest{ .value = 1 }),
+    );
+
+    const wrong_descriptor = makeExtensionInfo(ClientTestOtherExtension, 1, metadata);
+    try std.testing.expectError(
+        error.ExtensionMismatch,
+        client.sendExtension(wrong_descriptor, ClientTestExtensionRequest{ .value = 1 }),
+    );
+
+    try client.extension_lookups.ensureUnusedCapacity(client.allocator, 1);
+    client.extension_lookups.appendAssumeCapacity(.{
+        .name = ClientTestExtension.name,
+        .lookup = .{ .pending = makeCookie(xproto.QueryExtension, client.client_id, 1) },
+    });
+    const info = makeExtensionInfo(ClientTestExtension, client.client_id, metadata);
+    try std.testing.expectError(error.ExtensionNotReady, client.sendExtension(info, ClientTestExtensionRequest{ .value = 1 }));
+
+    client.extension_lookups.items[0].lookup = .{ .resolved = .absent };
+    try std.testing.expectError(error.ExtensionNotPresent, client.sendExtension(info, ClientTestExtensionRequest{ .value = 1 }));
+    try std.testing.expectEqual(@as(usize, 0), client.inbox.entries.count());
+}
+
+test "core and extension requests reject invalid and oversized packets before registration" {
+    var client = initTestClient(std.testing.allocator);
+    defer deinitTestClient(&client);
+    client.setup.maximum_request_length = 1;
+
+    try std.testing.expectError(error.InvalidRequestLength, client.send(ClientTestShortRequest{}));
+    try std.testing.expectError(error.RequestTooLarge, client.send(ClientTestOversizedRequest{}));
+    try std.testing.expectEqual(@as(usize, 0), client.inbox.entries.count());
+
+    const metadata = ExtensionMetadata{
+        .major_opcode = 201,
+        .first_event = 70,
+        .first_error = 150,
+    };
+    try client.extension_lookups.ensureUnusedCapacity(client.allocator, 1);
+    client.extension_lookups.appendAssumeCapacity(.{
+        .name = ClientTestExtension.name,
+        .lookup = .{ .resolved = .{ .present = metadata } },
+    });
+    const info = makeExtensionInfo(ClientTestExtension, client.client_id, metadata);
+    try std.testing.expectError(error.InvalidRequestLength, client.sendExtension(info, ClientTestShortExtensionRequest{}));
+    try std.testing.expectError(error.RequestTooLarge, client.sendExtension(info, ClientTestExtensionRequest{ .value = 1 }));
+    try std.testing.expectEqual(@as(usize, 0), client.inbox.entries.count());
 }
