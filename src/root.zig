@@ -7,5 +7,7 @@ pub const Handshake = @import("Handshake.zig");
 pub const protocol = @import("protocol.zig");
 
 test {
-    @import("std").testing.refAllDecls(@This());
+    const std = @import("std");
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(@import("protocol/generated/xproto.zig"));
 }
