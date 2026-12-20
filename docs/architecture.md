@@ -88,9 +88,15 @@ A request declaration supplies compile-time metadata and wire operations:
 - `decode(allocator, bytes, byte_order)` for reply-bearing requests
 - optional `isFinalReply(reply)` for multiple-response requests
 
-`protocol.validateRequest()` checks the declaration's required shape at
-compile time. `protocol.ResponseFor(Request)` specializes the response type,
-so callers do not need to name the reply type when waiting on a Cookie.
+`protocol.validateRequest()` checks a core declaration's required shape at
+compile time. Extension declarations use the separate
+`protocol.validateExtensionRequest()` contract: they name a static extension
+descriptor and their encoder receives the negotiated major opcode while still
+writing the complete packet. `protocol.writeExtensionRequestHeader()` is available
+for extensions using the conventional four-byte header, while unusual
+extensions can encode their own layout. `protocol.ResponseFor(Request)`
+specializes the response type for either contract, so callers do not need to name the reply
+type when waiting on a Cookie.
 
 ## Value-mask and value-list encoding
 
@@ -112,6 +118,31 @@ encoder and attribute declaration. This helper owns only mask construction
 and ordered serialization; request declarations continue to own their packet
 headers and request-specific length fields.
 
+## Extension discovery and requests
+
+Core requests remain statically described and use `Client.send()`. The core
+`protocol.xproto.QueryExtension` request discovers a case-sensitive extension
+name and returns its connection-specific major opcode, event base, and error
+base. `Client.prefetchExtension()` queues discovery without waiting;
+`Client.extensionInfo()` resolves and caches both present and absent results
+for that Client. Cache capacity is reserved before a query is registered.
+
+A copyable `Client.ExtensionInfo(Extension)` is tied to its descriptor type and
+originating Client. Extension requests use the separate
+`protocol.validateExtensionRequest()` contract and `Client.sendExtension()`;
+the extension-owned encoder receives the negotiated major opcode and writes
+the complete packet. Submitted extension requests then use the ordinary
+Cookie, Inbox sequence, `wait()`, and `discard()` lifecycle. Inbox remains
+unaware of extension opcodes and typed extension decoding.
+
+Ordinary extension event/error offsets are interpreted above Inbox using the
+negotiated first-event/first-error bases. GenericEvent is identified by its
+extension major opcode and its own 16-bit event type, not by first-event.
+Unknown X11 error codes remain available as raw values. Client validates every
+complete outgoing core or extension packet before registration: it must be at
+least four bytes, four-byte aligned, and no larger than the setup
+`maximum_request_length`. BIG-REQUESTS framing remains deferred.
+
 ## Request lifecycle
 
 The public request path is:
@@ -124,10 +155,11 @@ defer response.deinit();
 ```
 
 - `send()` checks that the Client is ready, invokes the request-owned encoder
-  to produce the complete packet, registers request state, and writes the bytes
-  to the buffered connection writer. It does not explicitly flush. The request
-  declaration owns valid X11 framing; Client does not inspect encoded bytes or
-  perform runtime packet validation.
+  to produce the complete packet, checks only its minimum size, four-byte
+  alignment, and server request-length limit, then registers request state and
+  writes the bytes to the buffered connection writer. It does not explicitly
+  flush or inspect/re-parse the encoded request header. The request declaration
+  continues to own valid X11 framing.
 - `flush()` sends buffered request bytes.
 - `wait(cookie)` validates the typed Cookie, receives and routes packets as
   necessary, and returns the matching typed reply, X11 error, no-reply success,
