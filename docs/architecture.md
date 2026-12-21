@@ -207,7 +207,28 @@ defer response.deinit();
   call returns `.done` after completion is established.
 - `discard(cookie)` abandons the caller's result. It does not cancel the request
   on the X server.
-- `waitEvent()` transfers the oldest queued raw event to the caller.
+- `waitEvent()` transfers the oldest queued raw event to the caller, flushing
+  pending output before it blocks for input when the queue is empty.
+- `poll(cookie)` returns the next completed typed result or `null` while the
+  request remains pending. It checks the Inbox first and reads at most one
+  currently available input chunk; it reuses the same response decoding,
+  ownership, and Cookie-retirement behavior as `wait()`.
+- `pollEvent()` transfers the oldest queued raw event or returns `null` after
+  one non-blocking input read when no event is queued.
+- `pollInput()` performs one non-blocking input read and routes every complete
+  packet in that chunk. Repeated calls until `false` drain currently available
+  input without decoding responses or transferring events.
+- `socketHandle()` returns a borrowed handle for external read-readiness
+  registration. The caller must not read, write, close, duplicate, or change
+  flags on it, and must unregister it before closing the Client.
+
+Polling is non-blocking for input only. It never flushes the writer and never
+queues the `GetInputFocus` synchronization barrier used by blocking `wait()`
+for certain no-reply and multiple-response requests. Call `flush()` explicitly
+when requests must be sent; it remains a potentially blocking write operation.
+A pending no-reply or multiple-response Cookie may therefore remain pending
+until later input provides completion progress. Use `wait()` when the blocking
+synchronization behavior is required.
 
 A caller must eventually consume a result with `wait()` or abandon it with
 `discard()`. Dropping a Cookie value does not notify the Client and does not
@@ -290,13 +311,20 @@ request entry remains authoritative for routing late packets. The heap is
 bounded by the number of outstanding discarded requests, and completion
 progress removes its minimum entries as soon as they are safe to retire.
 
-`Inbox.receive(reader)` consumes exactly one packet from a borrowed Reader. It
-first reads a fixed header and derives packet kind, optional full sequence, and
-trailing payload length. It then delegates to event routing or reply/error
-routing. Event and retained-response payloads share one allocation/read helper;
-responses for discarded entries are drained directly from the Reader without
-allocating their payload. The Inbox stores raw packets only. Typed reply
-validation and decoding remain in `Client` and the request declaration.
+The Inbox uses one incremental parser for blocking and non-blocking input.
+`readBuffer()` exposes fixed staging storage for a transport read;
+`receiveAvailable(count)` feeds the filled prefix into the parser, which retains
+partial 32-byte headers and payloads across calls. `pollInput()` drives this path
+without blocking. `Inbox.receive(reader)` uses the same parser but reads only the
+bytes needed to complete one packet, so a blocking wait can finish a packet
+previously left partial by polling. Header length and configured packet-size
+validation happen before payload allocation or sequence advancement. Retained
+packets allocate their complete byte buffer once; discarded responses drain
+without retaining payload storage. If a Cookie is discarded during partial
+payload reception, the partial allocation is released and the remaining bytes
+are drained. Allocation failure preserves staged input and parser offsets for
+retry. The Inbox stores raw packets only; typed reply validation and decoding
+remain in `Client` and the request declaration.
 
 The event FIFO and each entry's response FIFO use `std.Deque`. The Inbox owns
 queued packet payloads: `popEvent()` transfers an event to its caller, while
@@ -327,6 +355,7 @@ transferred Events retain it so they can be decoded after Client closes.
 | `Display` path and host slices | Caller | Borrowed; must remain valid while opening the connection. |
 | Allocator and `Io` | Caller | Borrowed by the library; must outlive resources created with them. |
 | Stream and connection buffers | `Connection` (then `Client`) | Released by `Connection.close()` or the owning Client. A live Connection is an owning value and must not be copied. |
+| Socket handle | `Connection`; borrowed by `Client.socketHandle()` | Valid only while the Client is open. External code may register readiness but must not perform I/O, close it, duplicate it, or change its flags. |
 | Setup response | `Client` after open | Released by `Client.close()`. A standalone `Handshake.Response` owns its allocated fields and must be deinitialized once. |
 | Inbox entries and queued packets/events | `Inbox` (owned by Client) | Released when consumed/retired or when the Inbox is deinitialized. |
 | Cookie | Caller value; request state belongs to Client/Inbox | Copying the value does not copy or extend the request lifecycle. |
@@ -370,7 +399,10 @@ The lifecycle state determines whether an error is sticky:
 | `open` / `openWithOptions` | Setup status is mapped to `HandshakeFailed` or `AuthenticationRequired`; `openWithDiagnostics` instead returns the owned `Handshake.Response`. `InvalidMaxPacketSize` and connection/setup errors are returned before a Client exists. | Not applicable; no Client has been returned. |
 | `send` | Request encoding, sequence validation, and allocation/registration failures before the application request is written. | A connection-writer error, including failure while writing an automatic synchronization barrier. |
 | `flush` | None after the Client has entered the method in the ready state. | Any writer flush error. |
-| `wait` | `InvalidCookie`, `MissingReply`, and request decoder errors. Decoder `OutOfMemory` leaves the raw reply queued for retry; other typed decode failures discard only that Cookie. X11 errors are returned in the response's `x11_error` variant, not as Client failures. | Errors from receiving/framing/routing packets, plus the `RepliesAfterFinalReply` protocol violation. |
+| `wait` / `poll` | `InvalidCookie`, `MissingReply`, and request decoder errors. Decoder `OutOfMemory` leaves the raw reply queued for retry; other typed decode failures discard only that Cookie. X11 errors are returned in the response's `x11_error` variant, not as Client failures. `poll` additionally returns `null` while pending. | Errors from receiving/framing/routing packets, plus the `RepliesAfterFinalReply` protocol violation. |
+| `waitEvent` / `pollEvent` | Transfer an owned queued event; `pollEvent` returns `null` when no event is available after its single non-blocking read. | `waitEvent` can fail while flushing or receiving; `pollEvent` follows `pollInput` error behavior. |
+| `pollInput` | `OutOfMemory` preserves staged bytes for retry; `PollUnavailable` reports that the supplied `Io` cannot perform a timed read and does not fail the Client. | Other transport, EOF, or framing errors. |
+| `socketHandle` | Returns a borrowed handle while the Client is ready. | `ClientClosed` or the retained first fatal Client error. |
 | `discard` | Invalid/consumed Cookies and allocation failure while preparing a discard. Discard abandons the Cookie; it does not cancel the server request. | No additional transport operation is performed. |
 | `waitEvent` | An already-queued event is transferred immediately. | Errors while flushing or receiving the stream. |
 | `close` | No error result; closing does not flush pending output. | Transitions to `closed` regardless of whether the prior state was `ready` or `failed`. |
@@ -420,13 +452,14 @@ extension per Client and submit typed extension-owned packets through
 `Client.sendExtension()`. Concrete extension-specific request and event
 modules are not yet included and can be added incrementally.
 
-Display-string and Xauthority discovery, resource-ID allocation, and typed
-core error/modifier representations are implemented. Non-blocking request/event
-polling, broad core or extension protocol coverage, and BIG-REQUESTS framing
-remain separate capabilities that do not change the existing module boundaries.
+Display-string and Xauthority discovery, resource-ID allocation, typed
+core error/modifier representations, and non-blocking input polling are
+implemented. Broad core or extension protocol coverage and BIG-REQUESTS
+framing remain separate capabilities that do not change the existing module
+boundaries.
 
 ## Remaining roadmap
 
-Non-blocking request/event polling, broader protocol coverage, and BIG-REQUESTS
-framing remain tracked follow-ups. Protocol coverage should expand incrementally
-from the pinned XML source and handwritten adapters.
+Broader protocol coverage and BIG-REQUESTS framing remain tracked follow-ups.
+Protocol coverage should expand incrementally from the pinned XML source and
+handwritten adapters.

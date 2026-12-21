@@ -515,6 +515,74 @@ pub fn flush(self: *Client) !void {
     };
 }
 
+/// Reads and routes one currently available input chunk without blocking.
+///
+/// `true` means bytes were read from the transport; `false` means no new
+/// transport bytes were ready. Allocation failures preserve staged Inbox input
+/// for a later retry. `PollUnavailable` does not fail the Client; other
+/// transport or framing errors retain the ordinary sticky-failure behavior.
+pub fn pollInput(self: *Client) !bool {
+    try self.checkReady();
+
+    const buffer = self.inbox.readBuffer() catch |err| {
+        if (err != error.OutOfMemory) self.fail(err);
+        return err;
+    };
+
+    const count = self.connection.readAvailable(buffer) catch |err| {
+        if (err != error.PollUnavailable) self.fail(err);
+        return err;
+    };
+    const available = count orelse return false;
+
+    self.inbox.receiveAvailable(available) catch |err| {
+        if (err != error.OutOfMemory) self.fail(err);
+        return err;
+    };
+    return true;
+}
+
+/// Returns the borrowed socket handle for external read-readiness registration.
+/// The Connection retains ownership; callers must not perform I/O or close it.
+pub fn socketHandle(self: *const Client) !Io.net.Socket.Handle {
+    try self.checkReady();
+    return self.connection.socketHandle();
+}
+
+/// Returns a completed Cookie response without waiting for future input.
+///
+/// A pending request causes at most one non-blocking input read. This method
+/// never flushes requests or queues the synchronization barrier used by `wait`.
+pub fn poll(self: *Client, cookie: anytype) !?responseOf(@TypeOf(cookie)) {
+    try self.checkReady();
+    const sequence = try self.cookieSeq(cookie);
+
+    const state = self.inbox.status(sequence) catch |err| {
+        if (err == error.InvalidSequence) return error.InvalidCookie;
+        return err;
+    };
+    if (std.meta.activeTag(state) == .pending) {
+        _ = try self.pollInput();
+        const updated = self.inbox.status(sequence) catch |err| {
+            if (err == error.InvalidSequence) return error.InvalidCookie;
+            return err;
+        };
+        if (std.meta.activeTag(updated) == .pending) return null;
+    }
+
+    // wait() sees an already completed state here, so it only performs the
+    // established decoding/ownership transition and cannot block or flush.
+    return try self.wait(cookie);
+}
+
+/// Transfers the oldest queued event, reading input once only when necessary.
+pub fn pollEvent(self: *Client) !?Event {
+    try self.checkReady();
+    if (self.inbox.popEvent()) |event| return event;
+    _ = try self.pollInput();
+    return self.inbox.popEvent();
+}
+
 /// Waits for the next response associated with a request Cookie.
 ///
 /// For multiple-response requests, each call returns one reply. Once all
@@ -1284,6 +1352,97 @@ test "malformed typed replies are request-local failures" {
     var response = try client.wait(valid_cookie);
     defer response.deinit();
     try std.testing.expectEqual(@as(u8, 0x4c), response.result.reply);
+}
+
+test "Client poll returns a queued response without reading the connection" {
+    var client = initTestClient(std.testing.allocator);
+    defer deinitTestClient(&client);
+
+    const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const bytes = makeClientTestPacket(1, @truncate(registration.sequence), 0x6b);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var response = (try client.poll(registration.cookie)) orelse return error.MissingResponse;
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u8, 0x6b), response.result.reply);
+}
+
+test "Client poll returns null for a pending request when no input is ready" {
+    var pair = try initTestConnection(std.testing.allocator);
+    defer pair.peer.close(std.testing.io);
+
+    var client = initTestClient(std.testing.allocator);
+    client.connection = pair.connection;
+    defer client.close();
+
+    const registration = try registerClientTestRequest(&client, TestSingleRequest, .single);
+    const sent_before_poll = client.inbox.last_sequence_sent;
+    try std.testing.expect((try client.poll(registration.cookie)) == null);
+    try std.testing.expectEqual(sent_before_poll, client.inbox.last_sequence_sent);
+    try client.checkReady();
+}
+
+test "Client pollEvent transfers an already queued event without reading" {
+    var client = initTestClient(std.testing.allocator);
+    defer deinitTestClient(&client);
+
+    const sequence = try client.inbox.registerRequest(.no_reply);
+    const bytes = makeClientTestPacket(2, @truncate(sequence), 0);
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var event = (try client.pollEvent()) orelse return error.MissingEvent;
+    defer event.deinit();
+    try std.testing.expectEqual(@as(u8, 2), event.bytes[0] & 0x7f);
+}
+
+test "Client pollInput returns false when no transport bytes are ready" {
+    var pair = try initTestConnection(std.testing.allocator);
+    defer pair.peer.close(std.testing.io);
+
+    var client = initTestClient(std.testing.allocator);
+    client.connection = pair.connection;
+    defer client.close();
+
+    try std.testing.expect(!try client.pollInput());
+    try client.checkReady();
+}
+
+test "Client poll returns successive multiple replies and then done" {
+    var client = initTestClient(std.testing.allocator);
+    defer deinitTestClient(&client);
+
+    const registration = try registerClientTestRequest(&client, TestFinalMultipleRequest, .multiple);
+    const ordinary_packet = makeClientTestPacket(1, @truncate(registration.sequence), 0x31);
+    const final_packet = makeClientTestPacket(1, @truncate(registration.sequence), 0xff);
+    var ordinary_reader = Io.Reader.fixed(&ordinary_packet);
+    var final_reader = Io.Reader.fixed(&final_packet);
+    try client.inbox.receive(&ordinary_reader);
+    try client.inbox.receive(&final_reader);
+
+    var ordinary = (try client.poll(registration.cookie)) orelse return error.MissingResponse;
+    defer ordinary.deinit();
+    try std.testing.expectEqual(@as(u8, 0x31), ordinary.result.reply);
+
+    var final = (try client.poll(registration.cookie)) orelse return error.MissingFinalResponse;
+    defer final.deinit();
+    try std.testing.expectEqual(@as(u8, 0xff), final.result.reply);
+
+    var done = (try client.poll(registration.cookie)) orelse return error.MissingCompletion;
+    defer done.deinit();
+    try std.testing.expect(done.result == .done);
+}
+
+test "Client socketHandle returns the borrowed Connection handle" {
+    var pair = try initTestConnection(std.testing.allocator);
+    defer pair.peer.close(std.testing.io);
+
+    var client = initTestClient(std.testing.allocator);
+    client.connection = pair.connection;
+    defer client.close();
+
+    try std.testing.expectEqual(client.connection.socketHandle(), try client.socketHandle());
 }
 
 test "Client wait decodes and consumes a single reply" {

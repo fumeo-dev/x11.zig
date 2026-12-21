@@ -109,6 +109,8 @@ its recorded byte order, then deinitialize the event when finished.
   extension discovery, typed requests, event/error decoding, and BIG-REQUESTS scope.
 - [Non-blocking polling](docs/decisions/0003-nonblocking-polling.md):
   poll semantics, transport readiness, and incremental input framing.
+- [Non-blocking polling guide](docs/nonblocking-polling.md):
+  request polling and external event-loop integration.
 - [Architecture](docs/architecture.md): module responsibilities, request
   lifecycle, sequence tracking, and ownership invariants.
 - [Testing](docs/testing.md): test discovery, unit and integration checks,

@@ -16,6 +16,8 @@ const Reader = Io.Reader;
 /// Default maximum size of one complete server packet, including its 32-byte header.
 pub const default_max_packet_size: usize = 64 * 1024 * 1024;
 
+const input_buffer_size = 4096;
+
 /// The expected response cardinality for an application request.
 pub const RequestKind = enum {
     no_reply,
@@ -83,6 +85,16 @@ const Header = struct {
     extra_len: usize,
 };
 
+const InProgressPacket = struct {
+    header_bytes: [32]u8 = undefined,
+    header_len: usize = 0,
+    header: ?Header = null,
+    packet_bytes: ?[]u8 = null,
+    packet_filled: usize = 0,
+    payload_discarded: usize = 0,
+    discarded: bool = false,
+};
+
 const Entry = struct {
     kind: RequestKind,
     /// Opaque identity supplied by the request owner.
@@ -134,6 +146,12 @@ discarded_min_heap: std.ArrayList(u64) = .empty,
 
 events: std.Deque(Event) = .empty,
 
+/// Fixed staging storage preserves socket bytes across parser allocation retries.
+input_buffer: [input_buffer_size]u8 = undefined,
+input_len: usize = 0,
+input_offset: usize = 0,
+in_progress: InProgressPacket = .{},
+
 /// A normal single-reply request is inserted before a run of no-reply
 /// requests can make the 16-bit sequence window ambiguous. Its response
 /// advances the read and completion watermarks through ordinary routing.
@@ -175,6 +193,9 @@ pub fn deinit(self: *Inbox) void {
     }
     self.events.deinit(self.allocator);
     self.discarded_min_heap.deinit(self.allocator);
+
+    if (self.in_progress.packet_bytes) |bytes| self.allocator.free(bytes);
+
     self.* = undefined;
 }
 
@@ -243,20 +264,115 @@ fn nextSequence(self: *const Inbox) !u64 {
 }
 
 /// Reads exactly one complete X11 packet and routes it to the appropriate
-/// request entry or event queue. Any error is fatal to the current connection:
-/// the header may already have been consumed when validation or I/O fails.
+/// request entry or event queue. Allocation failures preserve parser state;
+/// other framing and I/O errors may leave the stream unusable.
 pub fn receive(self: *Inbox, reader: *Reader) !void {
-    const header = try self.readHeader(reader);
+    if (try self.processBuffered(1) != 0) return;
 
-    switch (header.kind) {
-        .event => try self.receiveEvent(reader, &header),
-        .reply, .x11_error => try self.receiveResponse(reader, &header),
+    while (true) {
+        const needed = try self.bytesNeeded();
+        if (needed == 0) return error.InvalidInputState;
+
+        const count = @min(needed, self.input_buffer.len);
+        if (self.input_offset != self.input_len) return error.InputPending;
+
+        self.input_offset = 0;
+        self.input_len = 0;
+        try reader.readSliceAll(self.input_buffer[0..count]);
+        self.input_len = count;
+
+        if (try self.processBuffered(1) != 0) return;
     }
 }
 
-fn readHeader(self: *Inbox, reader: *Reader) !Header {
-    var bytes: [32]u8 = undefined;
-    try reader.readSliceAll(&bytes);
+/// Returns staging memory for one non-blocking transport read.
+///
+/// Previously staged bytes are processed before the buffer is returned. If a
+/// retry fails, no buffer is returned and the staged input remains intact.
+pub fn readBuffer(self: *Inbox) ![]u8 {
+    try self.processInput();
+    if (self.input_offset != self.input_len) return error.InputPending;
+    self.input_offset = 0;
+    self.input_len = 0;
+    return self.input_buffer[0..];
+}
+
+/// Makes `count` bytes in the staging buffer available to the incremental parser.
+/// Unconsumed bytes remain staged if processing returns an error.
+pub fn receiveAvailable(self: *Inbox, count: usize) !void {
+    if (self.input_offset != self.input_len) return error.InputPending;
+    if (count > self.input_buffer.len) return error.InvalidInputLength;
+    self.input_offset = 0;
+    self.input_len = count;
+    try self.processInput();
+}
+
+/// Processes all currently staged bytes without performing transport I/O.
+/// Retrying after OutOfMemory resumes from the saved parser and buffer offsets.
+pub fn processInput(self: *Inbox) !void {
+    _ = try self.processBuffered(std.math.maxInt(usize));
+}
+
+fn processBuffered(self: *Inbox, packet_limit: usize) !usize {
+    var completed: usize = 0;
+
+    while (completed < packet_limit) {
+        if (self.in_progress.header == null) {
+            const missing = 32 - self.in_progress.header_len;
+            const available = self.input_len - self.input_offset;
+            const count = @min(missing, available);
+            if (count != 0) {
+                const start = self.in_progress.header_len;
+                @memcpy(
+                    self.in_progress.header_bytes[start .. start + count],
+                    self.input_buffer[self.input_offset .. self.input_offset + count],
+                );
+                self.in_progress.header_len += count;
+                self.input_offset += count;
+            }
+            if (self.in_progress.header_len != 32) break;
+            self.in_progress.header = try self.decodeCurrentHeader();
+        }
+
+        try self.prepareCurrentPacket();
+        const header = self.in_progress.header.?;
+        const available = self.input_len - self.input_offset;
+
+        if (self.in_progress.discarded) {
+            const remaining = header.extra_len - self.in_progress.payload_discarded;
+            const count = @min(remaining, available);
+            self.in_progress.payload_discarded += count;
+            self.input_offset += count;
+            if (self.in_progress.payload_discarded != header.extra_len) break;
+        } else {
+            const packet_bytes = self.in_progress.packet_bytes.?;
+            const remaining = packet_bytes.len - self.in_progress.packet_filled;
+            const count = @min(remaining, available);
+            if (count != 0) {
+                const start = self.in_progress.packet_filled;
+                @memcpy(
+                    packet_bytes[start .. start + count],
+                    self.input_buffer[self.input_offset .. self.input_offset + count],
+                );
+                self.in_progress.packet_filled += count;
+                self.input_offset += count;
+            }
+            if (self.in_progress.packet_filled != packet_bytes.len) break;
+        }
+
+        try self.finishCurrentPacket();
+        completed += 1;
+    }
+
+    if (self.input_offset == self.input_len) {
+        self.input_offset = 0;
+        self.input_len = 0;
+    }
+    return completed;
+}
+
+fn decodeCurrentHeader(self: *Inbox) !Header {
+    const bytes = &self.in_progress.header_bytes;
 
     const kind: HeaderKind = switch (bytes[0]) {
         0 => .x11_error,
@@ -266,21 +382,96 @@ fn readHeader(self: *Inbox, reader: *Reader) !Header {
     const response_type = bytes[0] & 0x7f;
     const has_sequence = kind != .event or response_type != 11;
     const has_length = kind == .reply or (kind == .event and response_type == 35);
-    const extra_len = try extraLength(&bytes, has_length, self.byte_order);
+    const extra_len = try extraLength(bytes, has_length, self.byte_order);
     const packet_len = try totalLength(extra_len);
     if (packet_len > self.max_packet_size) return error.PacketTooLarge;
 
     const sequence: ?u64 = if (has_sequence)
-        try self.reconstructSequence(readU16(&bytes, 2, self.byte_order))
+        try self.reconstructSequence(readU16(bytes, 2, self.byte_order))
     else
         null;
 
     return .{
-        .bytes = bytes,
+        .bytes = self.in_progress.header_bytes,
         .kind = kind,
         .sequence = sequence,
         .extra_len = extra_len,
     };
+}
+
+fn prepareCurrentPacket(self: *Inbox) !void {
+    if (self.in_progress.discarded or self.in_progress.packet_bytes != null) return;
+
+    const header = self.in_progress.header.?;
+    if (header.kind != .event) {
+        const sequence = header.sequence.?;
+        const entry = self.entries.getPtr(sequence) orelse return error.UnknownRequestSequence;
+
+        if (entry.discarded) {
+            if (entry.kind == .no_reply and header.kind == .reply) return error.UnexpectedReply;
+            self.in_progress.discarded = true;
+            return;
+        }
+
+        if (sequence <= self.last_sequence_done) return error.PacketAfterCompletion;
+        if (entry.kind == .no_reply and header.kind == .reply) return error.UnexpectedReply;
+    }
+
+    const total_len = try totalLength(header.extra_len);
+    const packet_bytes = try self.allocator.alloc(u8, total_len);
+    @memcpy(packet_bytes[0..32], &header.bytes);
+    self.in_progress.packet_bytes = packet_bytes;
+    self.in_progress.packet_filled = 32;
+}
+
+fn finishCurrentPacket(self: *Inbox) !void {
+    const header = self.in_progress.header.?;
+
+    if (self.in_progress.discarded) {
+        const sequence = header.sequence.?;
+        const entry = self.entries.getPtr(sequence) orelse return error.UnknownRequestSequence;
+        if (header.kind == .x11_error or entry.kind == .single) {
+            self.advanceDone(sequence);
+        }
+    } else {
+        const packet_bytes = self.in_progress.packet_bytes.?;
+        switch (header.kind) {
+            .event => {
+                try self.events.pushBack(self.allocator, .{
+                    .allocator = self.allocator,
+                    .byte_order = self.byte_order,
+                    .sequence = header.sequence,
+                    .bytes = packet_bytes,
+                });
+            },
+            .reply, .x11_error => {
+                const sequence = header.sequence.?;
+                const entry = self.entries.getPtr(sequence) orelse return error.UnknownRequestSequence;
+                try entry.responses.pushBack(self.allocator, .{
+                    .allocator = self.allocator,
+                    .kind = if (header.kind == .reply) .reply else .x11_error,
+                    .bytes = packet_bytes,
+                });
+                if (header.kind == .x11_error or entry.kind == .single) {
+                    self.advanceDone(sequence);
+                }
+            },
+        }
+        self.in_progress.packet_bytes = null;
+    }
+
+    self.in_progress = .{};
+}
+
+fn bytesNeeded(self: *const Inbox) !usize {
+    if (self.in_progress.header == null) return 32 - self.in_progress.header_len;
+
+    const header = self.in_progress.header.?;
+    if (self.in_progress.discarded) {
+        return header.extra_len - self.in_progress.payload_discarded;
+    }
+
+    return (try totalLength(header.extra_len)) - self.in_progress.packet_filled;
 }
 
 fn reconstructSequence(self: *Inbox, wire_sequence: u16) !u64 {
@@ -303,68 +494,6 @@ fn reconstructSequence(self: *Inbox, wire_sequence: u16) !u64 {
     }
 
     return sequence;
-}
-
-fn receiveEvent(self: *Inbox, reader: *Reader, header: *const Header) !void {
-    var event = try self.readEvent(reader, header);
-    errdefer event.deinit();
-    try self.events.pushBack(self.allocator, event);
-}
-
-fn receiveResponse(self: *Inbox, reader: *Reader, header: *const Header) !void {
-    const sequence = header.sequence.?;
-    const entry = self.entries.getPtr(sequence) orelse return error.UnknownRequestSequence;
-
-    if (entry.discarded) {
-        if (entry.kind == .no_reply and header.kind == .reply) return error.UnexpectedReply;
-        try reader.discardAll(header.extra_len);
-        if (header.kind == .x11_error or entry.kind == .single) {
-            self.advanceDone(sequence);
-        }
-        return;
-    }
-
-    if (sequence <= self.last_sequence_done) return error.PacketAfterCompletion;
-    if (entry.kind == .no_reply and header.kind == .reply) return error.UnexpectedReply;
-
-    var packet = try self.readPacket(reader, header);
-    errdefer packet.deinit();
-    try entry.responses.pushBack(self.allocator, packet);
-
-    if (header.kind == .x11_error or entry.kind == .single) {
-        self.advanceDone(sequence);
-    }
-}
-
-fn readEvent(self: *Inbox, reader: *Reader, header: *const Header) !Event {
-    return .{
-        .allocator = self.allocator,
-        .byte_order = self.byte_order,
-        .sequence = header.sequence,
-        .bytes = try self.readBytes(reader, header),
-    };
-}
-
-fn readPacket(self: *Inbox, reader: *Reader, header: *const Header) !Packet {
-    return .{
-        .allocator = self.allocator,
-        .kind = switch (header.kind) {
-            .reply => .reply,
-            .x11_error => .x11_error,
-            .event => unreachable,
-        },
-        .bytes = try self.readBytes(reader, header),
-    };
-}
-
-fn readBytes(self: *Inbox, reader: *Reader, header: *const Header) ![]u8 {
-    const total_len = try totalLength(header.extra_len);
-    const bytes = try self.allocator.alloc(u8, total_len);
-    errdefer self.allocator.free(bytes);
-
-    @memcpy(bytes[0..32], &header.bytes);
-    try reader.readSliceAll(bytes[32..]);
-    return bytes;
 }
 
 fn extraLength(
@@ -503,6 +632,18 @@ pub fn discard(self: *Inbox, sequence: u64) !void {
     entry.responses = .empty;
     entry.discarded = true;
 
+    if (self.in_progress.header) |header| {
+        if (header.kind != .event and header.sequence.? == sequence) {
+            if (self.in_progress.packet_bytes) |bytes| {
+                self.in_progress.payload_discarded = self.in_progress.packet_filled - 32;
+                self.allocator.free(bytes);
+                self.in_progress.packet_bytes = null;
+                self.in_progress.packet_filled = 0;
+            }
+            self.in_progress.discarded = true;
+        }
+    }
+
     self.pushDiscarded(sequence);
 }
 
@@ -638,6 +779,230 @@ fn makeVariablePacketHeader(
     writeU16(bytes[0..], 2, sequence, byte_order);
     writeU32(bytes[0..], 4, length_words, byte_order);
     return bytes;
+}
+
+test "incremental input preserves a header split across calls" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const packet = makeEvent(2, 0, .little);
+    const first_buffer = try inbox.readBuffer();
+    @memcpy(first_buffer[0..10], packet[0..10]);
+    try inbox.receiveAvailable(10);
+    try std.testing.expect(inbox.popEvent() == null);
+
+    const second_buffer = try inbox.readBuffer();
+    @memcpy(second_buffer[0..22], packet[10..]);
+    try inbox.receiveAvailable(22);
+
+    var event = inbox.popEvent().?;
+    defer event.deinit();
+    try std.testing.expectEqualSlices(u8, &packet, event.bytes);
+}
+
+test "incremental input routes multiple packets from one read" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const first = makeEvent(2, 0, .little);
+    const second = makeEvent(3, 0, .little);
+    const buffer = try inbox.readBuffer();
+    @memcpy(buffer[0..32], &first);
+    @memcpy(buffer[32..64], &second);
+    try inbox.receiveAvailable(64);
+
+    var first_event = inbox.popEvent().?;
+    defer first_event.deinit();
+    var second_event = inbox.popEvent().?;
+    defer second_event.deinit();
+    try std.testing.expectEqual(@as(u8, 2), first_event.bytes[0] & 0x7f);
+    try std.testing.expectEqual(@as(u8, 3), second_event.bytes[0] & 0x7f);
+}
+
+test "incremental input preserves a partial GenericEvent payload in big endian" {
+    var inbox = Inbox.init(std.testing.allocator, .big);
+    defer inbox.deinit();
+
+    const header = makeVariablePacketHeader(35, 0, 2, .big);
+    var packet: [40]u8 = @splat(0);
+    @memcpy(packet[0..32], &header);
+    @memcpy(packet[32..], "12345678");
+
+    const first_buffer = try inbox.readBuffer();
+    @memcpy(first_buffer[0..35], packet[0..35]);
+    try inbox.receiveAvailable(35);
+    try std.testing.expect(inbox.popEvent() == null);
+
+    const second_buffer = try inbox.readBuffer();
+    @memcpy(second_buffer[0..5], packet[35..]);
+    try inbox.receiveAvailable(5);
+
+    var event = inbox.popEvent().?;
+    defer event.deinit();
+    try std.testing.expectEqualSlices(u8, &packet, event.bytes);
+    try std.testing.expectEqual(@as(?u64, 0), event.sequence);
+}
+
+test "blocking receive completes a packet previously left partial by polling" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const packet = makeEvent(2, 0, .little);
+    const buffer = try inbox.readBuffer();
+    @memcpy(buffer[0..9], packet[0..9]);
+    try inbox.receiveAvailable(9);
+
+    var reader = Reader.fixed(packet[9..]);
+    try inbox.receive(&reader);
+
+    var event = inbox.popEvent().?;
+    defer event.deinit();
+    try std.testing.expectEqualSlices(u8, &packet, event.bytes);
+}
+
+test "discard during a partial response releases storage and drains the remainder" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    const header = makeVariablePacketHeader(1, @truncate(sequence), 2, .little);
+    var packet: [40]u8 = @splat(0);
+    @memcpy(packet[0..32], &header);
+    @memcpy(packet[32..], "12345678");
+
+    const first_buffer = try inbox.readBuffer();
+    @memcpy(first_buffer[0..36], packet[0..36]);
+    try inbox.receiveAvailable(36);
+    try std.testing.expect(inbox.in_progress.packet_bytes != null);
+
+    try inbox.discard(sequence);
+    try std.testing.expect(inbox.in_progress.packet_bytes == null);
+    try std.testing.expect(inbox.in_progress.discarded);
+
+    const second_buffer = try inbox.readBuffer();
+    @memcpy(second_buffer[0..4], packet[36..]);
+    try inbox.receiveAvailable(4);
+    try std.testing.expect(!inbox.entries.contains(sequence));
+}
+
+test "allocation failure after the header retains staged payload for retry" {
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var inbox = Inbox.init(failing_allocator.allocator(), .little);
+    defer inbox.deinit();
+
+    try inbox.reserveRequestEntries(1);
+    const sequence = try inbox.registerRequest(.single);
+    const header = makeVariablePacketHeader(1, @truncate(sequence), 2, .little);
+    var packet: [40]u8 = @splat(0);
+    @memcpy(packet[0..32], &header);
+    @memcpy(packet[32..], "12345678");
+
+    failing_allocator.fail_index = failing_allocator.alloc_index;
+    const buffer = try inbox.readBuffer();
+    @memcpy(buffer[0..40], &packet);
+    try std.testing.expectError(error.OutOfMemory, inbox.receiveAvailable(40));
+    failing_allocator.fail_index = std.math.maxInt(usize);
+    try inbox.processInput();
+
+    const state = try inbox.status(sequence);
+    try std.testing.expect(state == .packet);
+    try std.testing.expectEqualSlices(u8, &packet, state.packet.bytes);
+}
+
+test "incremental response payload is retained across reads" {
+    var inbox = Inbox.init(std.testing.allocator, .big);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    const header = makeVariablePacketHeader(1, @truncate(sequence), 2, .big);
+    var packet: [40]u8 = @splat(0);
+    @memcpy(packet[0..32], &header);
+    @memcpy(packet[32..], "abcdefgh");
+
+    const first_buffer = try inbox.readBuffer();
+    @memcpy(first_buffer[0..35], packet[0..35]);
+    try inbox.receiveAvailable(35);
+    try std.testing.expect((try inbox.status(sequence)) == .pending);
+
+    const second_buffer = try inbox.readBuffer();
+    @memcpy(second_buffer[0..5], packet[35..]);
+    try inbox.receiveAvailable(5);
+
+    const state = try inbox.status(sequence);
+    try std.testing.expect(state == .packet);
+    try std.testing.expectEqualSlices(u8, &packet, state.packet.bytes);
+    try std.testing.expectEqual(Inbox.PacketKind.reply, state.packet.kind);
+}
+
+test "incremental input routes interleaved replies errors and events in order" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const reply_sequence = try inbox.registerRequest(.single);
+    const error_sequence = try inbox.registerRequest(.single);
+    const event_sequence = try inbox.registerRequest(.no_reply);
+
+    const reply = makeReply(@truncate(reply_sequence), .little);
+    const packet_error = makeError(@truncate(error_sequence), .little);
+    const event_packet = makeEvent(2, @truncate(event_sequence), .little);
+
+    const buffer = try inbox.readBuffer();
+    @memcpy(buffer[0..32], &reply);
+    @memcpy(buffer[32..64], &packet_error);
+    @memcpy(buffer[64..96], &event_packet);
+    try inbox.receiveAvailable(96);
+
+    const reply_state = try inbox.status(reply_sequence);
+    try std.testing.expect(reply_state == .packet);
+    try std.testing.expectEqual(Inbox.PacketKind.reply, reply_state.packet.kind);
+
+    const error_state = try inbox.status(error_sequence);
+    try std.testing.expect(error_state == .packet);
+    try std.testing.expectEqual(Inbox.PacketKind.x11_error, error_state.packet.kind);
+
+    var event = inbox.popEvent().?;
+    defer event.deinit();
+    try std.testing.expectEqual(@as(?u64, event_sequence), event.sequence);
+    try std.testing.expectEqual(@as(u8, 2), event.bytes[0] & 0x7f);
+    try std.testing.expect(inbox.popEvent() == null);
+}
+
+test "incremental big-endian response retains the reconstructed sequence" {
+    var inbox = Inbox.init(std.testing.allocator, .big);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    const packet = makeReply(@truncate(sequence), .big);
+    const buffer = try inbox.readBuffer();
+    @memcpy(buffer[0..32], &packet);
+    try inbox.receiveAvailable(32);
+
+    const state = try inbox.status(sequence);
+    try std.testing.expect(state == .packet);
+    try std.testing.expectEqual(sequence, inbox.last_sequence_read);
+    try std.testing.expectEqualSlices(u8, &packet, state.packet.bytes);
+}
+
+test "discard before a split header completes drains the response payload" {
+    var inbox = Inbox.init(std.testing.allocator, .little);
+    defer inbox.deinit();
+
+    const sequence = try inbox.registerRequest(.single);
+    const header = makeVariablePacketHeader(1, @truncate(sequence), 2, .little);
+    var packet: [40]u8 = @splat(0);
+    @memcpy(packet[0..32], &header);
+    @memcpy(packet[32..], "abcdefgh");
+
+    const first_buffer = try inbox.readBuffer();
+    @memcpy(first_buffer[0..11], packet[0..11]);
+    try inbox.receiveAvailable(11);
+    try inbox.discard(sequence);
+
+    const second_buffer = try inbox.readBuffer();
+    @memcpy(second_buffer[0..29], packet[11..40]);
+    try inbox.receiveAvailable(29);
+    try std.testing.expect(!inbox.entries.contains(sequence));
+    try std.testing.expect(inbox.popEvent() == null);
 }
 
 fn enqueueEventWithAllocator(allocator: Allocator) !void {

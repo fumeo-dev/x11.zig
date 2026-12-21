@@ -42,15 +42,19 @@ revision; do not treat a historical count as a guarantee for later changes.
 
 The core unit suite exercises:
 
-- `Client`: typed Cookies, request submission, waits, errors, ownership,
-  mutually exclusive ready/failed/closed lifecycle transitions, first-failure
-  retention, idempotent failed-state close and resource release, request-local
-  decode recovery, diagnostic setup results, and legacy handshake error mapping.
-- `Inbox`: packet framing, sequence reconstruction, synchronization, reply
-  routing, event and response FIFO wraparound/growth, ownership transfer,
-  allocation-failure cleanup during queue growth, discarded-request
-  retirement, and configured packet-size boundaries for replies and
-  GenericEvents in both byte orders.
+- `Client`: typed Cookies, request submission, blocking waits and non-blocking
+  polling, pending and queued results, multiple-response completion through
+  `poll()`, event FIFO transfer, borrowed socket-handle access, errors,
+  ownership, lifecycle transitions, first-failure retention, request-local
+  decode recovery, and diagnostic setup results.
+- `Connection`: numeric TCP endpoint parsing, no-data timed reads, consuming
+  reader-buffered bytes before socket reads, and immediately available socket
+  input using `std.testing.io` loopback streams.
+- `Inbox`: packet framing, incremental split headers and payloads, multiple
+  packets per input chunk, interleaved replies/errors/events, both byte orders,
+  blocking completion after partial polling, discard before and during partial
+  responses, allocation-failure retry after input consumption, sequence
+  reconstruction, FIFO behavior, ownership transfer, and packet-size limits.
 - `Handshake`: setup request encoding and setup response parsing.
 - `protocol`: shared responses, request-contract checks, and X11 error decoding.
 - Core request/event declarations: byte encoding and typed decoding.
@@ -70,10 +74,11 @@ The core unit suite exercises:
   freshness, supported request/reply/list/event constructs, and explicit
   rejection of unsupported declarations.
 
-`Connection` has focused unit coverage for numeric TCP endpoints; its stream
-setup, buffered I/O ownership, and cleanup failure paths still need deterministic
-fixtures where practical. `Display` remains a simple endpoint value; its parsing
-behavior is tested through `DisplayDiscovery`.
+`Connection` now has deterministic loopback coverage for the non-blocking
+read path and reader-buffer ordering. Broader connection setup and cleanup
+failure paths still need deterministic fixtures where practical. `Display`
+remains a simple endpoint value; its parsing behavior is tested through
+`DisplayDiscovery`.
 
 ### X11 integration test
 
