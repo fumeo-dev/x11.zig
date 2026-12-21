@@ -62,14 +62,18 @@ The core unit suite exercises:
   and absent replies, both byte orders, malformed replies, prefetch/cache
   resolution, foreign metadata rejection, negotiated-opcode submission,
   GenericEvent identification, and outgoing request-size checks.
+- `DisplayDiscovery`: local and TCP DISPLAY parsing, display/screen numbers,
+  IPv4/IPv6 endpoint resolution, loopback FamilyLocal matching, Xauthority
+  family/address/number/protocol matching, wildcard records, and malformed
+  or truncated files.
 - The pinned XML protocol generator: deterministic output, checked-in output
   freshness, supported request/reply/list/event constructs, and explicit
   rejection of unsupported declarations.
 
-`Connection` and `Display` have comparatively little or no module-local unit
-test coverage. That is a gap to address with deterministic I/O fixtures where
-practical, rather than assuming the integration scenario covers all of their
-failure paths.
+`Connection` has focused unit coverage for numeric TCP endpoints; its stream
+setup, buffered I/O ownership, and cleanup failure paths still need deterministic
+fixtures where practical. `Display` remains a simple endpoint value; its parsing
+behavior is tested through `DisplayDiscovery`.
 
 ### X11 integration test
 
