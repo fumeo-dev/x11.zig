@@ -54,6 +54,8 @@ The core unit suite exercises:
 - `Handshake`: setup request encoding and setup response parsing.
 - `protocol`: shared responses, request-contract checks, and X11 error decoding.
 - Core request/event declarations: byte encoding and typed decoding.
+- Typed X11 error codes: all 17 core values and lossless preservation of
+  unknown core/extension codes; KeyPress modifier, button, and reserved bits.
 - `ValueList` and window-attribute requests: mask construction, omitted fields,
   explicit zero values, typed value ordering, and both byte orders.
 - `QueryExtension` and Client extension state: padded request names, present

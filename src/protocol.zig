@@ -54,7 +54,7 @@ test "writes the common extension request header in both byte orders" {
 /// The sequence is the 16-bit value from the wire. Inbox is responsible for
 /// extending it to the full client-side request sequence.
 pub const X11Error = struct {
-    code: u8,
+    code: xproto.ErrorCode,
     sequence: u16,
     bad_value: u32,
     minor_opcode: u16,
@@ -68,7 +68,7 @@ pub const X11Error = struct {
 
         if (try reader.takeByte() != 0) return error.InvalidPacket;
 
-        const code = try reader.takeByte();
+        const code: xproto.ErrorCode = @fromBackingInt(@intCast(try reader.takeByte()));
         const sequence = try reader.takeInt(u16, byte_order);
         const bad_value = try reader.takeInt(u32, byte_order);
         const minor_opcode = try reader.takeInt(u16, byte_order);
@@ -380,11 +380,42 @@ test "decodes a shared X11 error packet" {
     };
 
     const decoded = try X11Error.decode(&bytes, .big);
-    try std.testing.expectEqual(@as(u8, 3), decoded.code);
+    try std.testing.expectEqual(xproto.ErrorCode.bad_window, decoded.code);
     try std.testing.expectEqual(@as(u16, 0x1234), decoded.sequence);
     try std.testing.expectEqual(@as(u32, 0x01020304), decoded.bad_value);
     try std.testing.expectEqual(@as(u16, 5), decoded.minor_opcode);
     try std.testing.expectEqual(@as(u8, 6), decoded.major_opcode);
+
+    var unknown_bytes = bytes;
+    unknown_bytes[1] = 0xe7;
+    const unknown = try X11Error.decode(&unknown_bytes, .big);
+    try std.testing.expectEqual(@as(u8, 0xe7), @backingInt(unknown.code));
+}
+
+test "core X11 error codes match their wire values" {
+    const codes = [_]xproto.ErrorCode{
+        .bad_request,
+        .bad_value,
+        .bad_window,
+        .bad_pixmap,
+        .bad_atom,
+        .bad_cursor,
+        .bad_font,
+        .bad_match,
+        .bad_drawable,
+        .bad_access,
+        .bad_alloc,
+        .bad_color,
+        .bad_gc,
+        .bad_id_choice,
+        .bad_name,
+        .bad_length,
+        .bad_implementation,
+    };
+
+    for (codes, 0..) |code, index| {
+        try std.testing.expectEqual(@as(u8, @intCast(index + 1)), @backingInt(code));
+    }
 }
 
 test "rejects malformed X11 error packets" {

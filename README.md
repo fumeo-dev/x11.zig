@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
             .{reply.focus},
         ),
         .x11_error => |err| {
-            std.debug.print("X11 error: {d}\n", .{err.code});
+            std.debug.print("X11 error: {d}\n", .{@intFromEnum(err.code)});
             return error.X11RequestFailed;
         },
     }

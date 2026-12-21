@@ -1,5 +1,56 @@
 //! Core X11 scalar and reusable data types.
 
+/// Known core X11 error codes.
+///
+/// This is non-exhaustive so unknown core or extension error codes retain
+/// their original wire value when converted with `@enumFromInt`.
+pub const ErrorCode = enum(u8) {
+    bad_request = 1,
+    bad_value = 2,
+    bad_window = 3,
+    bad_pixmap = 4,
+    bad_atom = 5,
+    bad_cursor = 6,
+    bad_font = 7,
+    bad_match = 8,
+    bad_drawable = 9,
+    bad_access = 10,
+    bad_alloc = 11,
+    bad_color = 12,
+    bad_gc = 13,
+    bad_id_choice = 14,
+    bad_name = 15,
+    bad_length = 16,
+    bad_implementation = 17,
+    _,
+};
+
+/// Modifier and button state carried by core key events.
+///
+/// `reserved` retains three unused high bits. The protocol requires them to
+/// be zero, but preserving received values avoids discarding information.
+pub const ModifierState = packed struct(u16) {
+    shift: bool = false,
+    lock: bool = false,
+    control: bool = false,
+    mod1: bool = false,
+    mod2: bool = false,
+    mod3: bool = false,
+    mod4: bool = false,
+    mod5: bool = false,
+    button1: bool = false,
+    button2: bool = false,
+    button3: bool = false,
+    button4: bool = false,
+    button5: bool = false,
+    reserved: u3 = 0,
+
+    /// Returns the complete original 16-bit mask, including reserved bits.
+    pub fn raw(self: @This()) u16 {
+        return @bitCast(self);
+    }
+};
+
 /// X11 window resource identifier.
 pub const Window = u32;
 

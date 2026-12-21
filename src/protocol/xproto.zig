@@ -5,6 +5,8 @@
 
 const types = @import("xproto/types.zig");
 
+pub const ErrorCode = types.ErrorCode;
+pub const ModifierState = types.ModifierState;
 pub const Window = types.Window;
 pub const Drawable = types.Drawable;
 pub const Pixmap = types.Pixmap;

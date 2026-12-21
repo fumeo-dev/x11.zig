@@ -1424,7 +1424,7 @@ test "Client wait returns decoded X11 errors" {
     defer response.deinit();
 
     try std.testing.expect(std.meta.activeTag(response.result) == .x11_error);
-    try std.testing.expectEqual(@as(u8, 3), response.result.x11_error.code);
+    try std.testing.expectEqual(protocol.xproto.ErrorCode.bad_window, response.result.x11_error.code);
     try client.checkReady();
 }
 
@@ -1486,7 +1486,7 @@ test "multiple-response requests terminate on an X11 error" {
     defer response.deinit();
 
     try std.testing.expect(response.result == .x11_error);
-    try std.testing.expectEqual(@as(u8, 5), response.result.x11_error.code);
+    try std.testing.expectEqual(protocol.xproto.ErrorCode.bad_atom, response.result.x11_error.code);
     try std.testing.expectError(error.InvalidCookie, client.wait(cookie));
 }
 
@@ -1703,7 +1703,7 @@ test "ExtensionInfo maps dynamic event/error bases and identifies GenericEvent" 
     var unknown_error: [32]u8 = @splat(0);
     unknown_error[1] = 250;
     const decoded = try protocol.X11Error.decode(&unknown_error, .little);
-    try std.testing.expectEqual(@as(u8, 250), decoded.code);
+    try std.testing.expectEqual(@as(u8, 250), @backingInt(decoded.code));
 }
 
 test "extension prefetch caches present and absent results and sendExtension uses negotiated opcode" {

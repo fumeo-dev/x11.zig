@@ -370,6 +370,20 @@ The `RepliesAfterFinalReply` error remains fatal because it indicates that the
 server continued a multiple-response stream after its declared terminal reply.
 
 
+## Core error codes and key/button state
+
+`protocol.X11Error.code` uses the non-exhaustive
+`protocol.xproto.ErrorCode` enum for the 17 core X11 error codes. Values not
+named by the core protocol, including extension error codes, remain intact as
+unnamed enum values; use `@intFromEnum(err.code)` to retrieve the original
+wire byte.
+
+`protocol.xproto.KeyPress.state` uses `protocol.xproto.ModifierState`, a
+16-bit packed representation of the Shift, Lock, Control, Mod1–Mod5, and
+Button1–Button5 bits. The protocol requires the three high `reserved` bits to
+be zero; the decoder nevertheless retains them, and `raw()` returns the full
+original mask.
+
 ## Current protocol scope
 
 The core namespace currently contains six requests (`GetInputFocus`,
