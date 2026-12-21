@@ -107,6 +107,8 @@ its recorded byte order, then deinitialize the event when finished.
   the selected source-of-truth and generation model for protocol declarations.
 - [Extension protocol architecture](docs/decisions/0002-extension-protocol.md):
   extension discovery, typed requests, event/error decoding, and BIG-REQUESTS scope.
+- [Non-blocking polling](docs/decisions/0003-nonblocking-polling.md):
+  poll semantics, transport readiness, and incremental input framing.
 - [Architecture](docs/architecture.md): module responsibilities, request
   lifecycle, sequence tracking, and ownership invariants.
 - [Testing](docs/testing.md): test discovery, unit and integration checks,
