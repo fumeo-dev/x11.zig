@@ -1,7 +1,8 @@
 # ADR 0003: Non-blocking request and event polling
 
-- Status: Proposed for review
+- Status: Accepted
 - Issue: [#36](https://github.com/fumeo-dev/x11.zig/issues/36)
+- Accepted via: [PR #65](https://github.com/fumeo-dev/x11.zig/pull/65), merge commit `2529d187791206b2633f54a9cfe7899232c78c97`
 - Date: 2026-12-21
 
 ## Context
