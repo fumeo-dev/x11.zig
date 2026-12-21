@@ -66,6 +66,9 @@ The core unit suite exercises:
   and absent replies, both byte orders, malformed replies, prefetch/cache
   resolution, foreign metadata rejection, negotiated-opcode submission,
   GenericEvent identification, and outgoing request-size checks.
+- Generated `QueryTree`: flat-namespace export, both-byte-order request/reply
+  fixtures, empty and non-empty child lists, malformed/truncated lengths,
+  allocation failure, and typed Client response retry/deinitialization.
 - `DisplayDiscovery`: local and TCP DISPLAY parsing, display/screen numbers,
   IPv4/IPv6 endpoint resolution, loopback FamilyLocal matching, Xauthority
   family/address/number/protocol matching, wildcard records, and malformed
@@ -88,6 +91,8 @@ connects to Xvfb and exercises:
 - X11 connection setup through `Client.open()`.
 - `GetGeometry` and `GetInputFocus`, including waiting in reverse request order.
 - Window creation and mapping.
+- `QueryTree` on the created window, verifying its root, parent, and empty
+  child list through the public typed Cookie/response lifecycle.
 - Receipt and decoding of a live `Expose` event.
 - Completion of a no-reply `MapWindow` request using the synchronization
   barrier.

@@ -49,6 +49,16 @@ pub fn main(init: std.process.Init) !void {
     defer created.deinit();
     if (created.result != .success) return error.CreateWindowFailed;
 
+    const tree_cookie = try client.send(x11.protocol.xproto.QueryTree{
+        .window = window,
+    });
+    var tree = try client.wait(tree_cookie);
+    defer tree.deinit();
+    if (tree.result != .reply) return error.QueryTreeFailed;
+    if (tree.result.reply.root != root) return error.QueryTreeRootMismatch;
+    if (tree.result.reply.parent != root) return error.QueryTreeParentMismatch;
+    if (tree.result.reply.children.len != 0) return error.QueryTreeUnexpectedChildren;
+
     // Mapping the new window must produce a real Expose event.
     const map_cookie = try client.send(x11.protocol.xproto.MapWindow{
         .window = window,

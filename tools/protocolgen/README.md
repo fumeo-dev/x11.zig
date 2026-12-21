@@ -39,7 +39,9 @@ The parser explicitly supports only:
   framing.
 
 The generated `QueryTree` encoder/reply decoder demonstrates a fixed request,
-a fixed reply prefix, and a variable-length `WINDOW` list. The generated
+a fixed reply prefix, and a variable-length `WINDOW` list. `QueryTree` is
+re-exported through the flat public `protocol.xproto` namespace; its generated
+wire implementation is not duplicated in handwritten code. The generated
 `Expose` decoder demonstrates a fixed event layout. The generator deliberately
 rejects enums, masks, unions, switches, expressions, alignment padding,
 variable-sized nested structures, event copies, imports, extension requests,

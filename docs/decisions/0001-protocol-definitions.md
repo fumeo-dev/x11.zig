@@ -125,10 +125,15 @@ so generation and tests are offline.
 The generated `QueryTree` request/reply covers its fixed request, 32-byte
 reply prefix, and counted `WINDOW` list; generated `Expose` covers the fixed
 event packet. Their request/reply/event fixtures exercise both byte orders.
+`QueryTree` is re-exported through the flat public `protocol.xproto` namespace;
+its wire encoder and decoder remain in the checked-in generated module.
 The generator is a Python 3 standard-library maintainer tool. It writes
-`src/protocol/generated/xproto.zig`; that module is included in test discovery
-but is not exported into the flat public `protocol.xproto` namespace. CI
-checks deterministic output and runs parser tests for unsupported constructs.
+`src/protocol/generated/xproto.zig`, which is included in test discovery.
+The generated module imports the dependency-neutral `protocol/request.zig`
+contract module, while `protocol.zig` re-exports the same public
+`ResponseKind` and `validateRequest()` declarations. This avoids an import
+cycle when the generated request is exposed through `protocol.xproto`.
+CI checks deterministic output and rejects unsupported constructs.
 
 The extension request contract and BIG-REQUESTS boundary are defined in
 [ADR 0002](0002-extension-protocol.md). The generator must preserve that

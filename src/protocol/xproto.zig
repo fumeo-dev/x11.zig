@@ -3,6 +3,7 @@
 //! Requests, events, reusable types, and XID types are intentionally exposed
 //! from this single namespace.
 
+const generated = @import("generated/xproto.zig");
 const types = @import("xproto/types.zig");
 
 pub const ErrorCode = types.ErrorCode;
@@ -27,6 +28,7 @@ pub const MapWindow = @import("xproto/requests/MapWindow.zig").MapWindow;
 pub const CreateWindow = @import("xproto/requests/CreateWindow.zig").CreateWindow;
 pub const ChangeWindowAttributes = @import("xproto/requests/ChangeWindowAttributes.zig").ChangeWindowAttributes;
 pub const QueryExtension = @import("xproto/requests/QueryExtension.zig").QueryExtension;
+pub const QueryTree = generated.QueryTree;
 
 pub const Expose = @import("xproto/events/Expose.zig").Expose;
 pub const KeyPress = @import("xproto/events/KeyPress.zig").KeyPress;

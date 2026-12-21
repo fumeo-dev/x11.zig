@@ -120,6 +120,12 @@ ready/failed/closed lifecycle.
 
 A request declaration supplies compile-time metadata and wire operations:
 
+The shared `ResponseKind` and `validateRequest()` contract is implemented
+in the dependency-neutral `protocol/request.zig` module. `protocol.zig`
+re-exports those declarations for existing callers; generated declarations
+depend on the internal module so they can be exported through
+`protocol.xproto` without creating an import cycle.
+
 - `opcode: u8`
 - `response_kind: protocol.ResponseKind`
 - `Reply`, with `void` for no-reply requests
@@ -440,11 +446,13 @@ original mask.
 
 ## Current protocol scope
 
-The core namespace currently contains six requests (`GetInputFocus`,
-`GetGeometry`, `MapWindow`, `CreateWindow`, `ChangeWindowAttributes`, and
-`QueryExtension`) and two core event decoders (`Expose` and `KeyPress`). The
-two window-attribute requests share the typed `WindowAttributes` value-list
-encoder.
+The core namespace currently contains seven requests (`GetInputFocus`,
+`GetGeometry`, `MapWindow`, `CreateWindow`, `ChangeWindowAttributes`,
+`QueryExtension`, and generated `QueryTree`) and two core event decoders
+(`Expose` and `KeyPress`). `QueryTree` exercises the generated request/reply
+path through the same `Client` Cookie and response-ownership contract as
+handwritten requests. The two window-attribute requests share the typed
+`WindowAttributes` value-list encoder.
 
 The generic negotiated-extension path is implemented: callers discover an
 extension per Client and submit typed extension-owned packets through
