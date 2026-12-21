@@ -404,7 +404,6 @@ The lifecycle state determines whether an error is sticky:
 | `pollInput` | `OutOfMemory` preserves staged bytes for retry; `PollUnavailable` reports that the supplied `Io` cannot perform a timed read and does not fail the Client. | Other transport, EOF, or framing errors. |
 | `socketHandle` | Returns a borrowed handle while the Client is ready. | `ClientClosed` or the retained first fatal Client error. |
 | `discard` | Invalid/consumed Cookies and allocation failure while preparing a discard. Discard abandons the Cookie; it does not cancel the server request. | No additional transport operation is performed. |
-| `waitEvent` | An already-queued event is transferred immediately. | Errors while flushing or receiving the stream. |
 | `close` | No error result; closing does not flush pending output. | Transitions to `closed` regardless of whether the prior state was `ready` or `failed`. |
 
 Transport writes, flushes, and Inbox receive errors are treated as fatal because
