@@ -11,6 +11,7 @@ const Io = std.Io;
 const HostName = Io.net.HostName;
 const Stream = Io.net.Stream;
 const UnixAddress = Io.net.UnixAddress;
+const IpAddress = Io.net.IpAddress;
 
 const buffer_size = 4096;
 
@@ -73,6 +74,25 @@ fn openUnix(io: Io, path: []const u8) !Stream {
 }
 
 fn openTcp(io: Io, display: Display.Tcp) !Stream {
+    if (parseTcpAddress(display.host, display.port)) |address| {
+        return address.connect(io, .{ .mode = .stream });
+    }
+
+    if (std.mem.indexOfScalar(u8, display.host, '%') != null) {
+        const address = try IpAddress.resolve(io, display.host, display.port);
+        return address.connect(io, .{ .mode = .stream });
+    }
+
     const host = try HostName.init(display.host);
     return host.connect(io, display.port, .{ .mode = .stream });
+}
+
+fn parseTcpAddress(host: []const u8, port: u16) ?IpAddress {
+    return IpAddress.parse(host, port) catch null;
+}
+
+test "parses numeric TCP endpoints before hostname resolution" {
+    try std.testing.expect(std.meta.activeTag(parseTcpAddress("192.0.2.7", 6000).?) == .ip4);
+    try std.testing.expect(std.meta.activeTag(parseTcpAddress("2001:db8::7", 6000).?) == .ip6);
+    try std.testing.expect(parseTcpAddress("not-an-ip", 6000) == null);
 }

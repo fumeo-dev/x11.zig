@@ -35,6 +35,7 @@ wire encoding/decoding to request and event declarations in `protocol`.
 | Module | Owns / does | Does not do |
 | --- | --- | --- |
 | `Display.zig` | Describes a Unix socket path or TCP host and port. | Parse `DISPLAY`, resolve display numbers, connect, or perform I/O. |
+| `DisplayDiscovery.zig` | Parses `DISPLAY`, reads Xauthority records, and returns an explicit endpoint with matching credentials. | Mutate `Display`, open a socket, or perform the X11 handshake. |
 | `Connection.zig` | Opens the endpoint and owns the stream plus reader/writer buffers. | Interpret X11 packets or perform setup. |
 | `Handshake.zig` | Encodes the setup request and parses success, failure, and authentication-required responses. | Open or own the transport. |
 | `protocol.zig` | Defines shared response types, request contracts, X11 errors, and the flat `protocol.xproto` namespace. | Own a connection or route packets. |
@@ -68,8 +69,30 @@ results. The options parameter retains the same byte-order and authorization
 inputs as `Client.openWithOptions()`.
 
 `Display` is an explicit endpoint value. Display-string parsing and Xauthority
-discovery are separate concerns and should not be inserted into
-`Connection.open()`.
+discovery are provided separately by `DisplayDiscovery`; they are not inserted
+into `Display` or `Connection.open()`.
+
+`DisplayDiscovery.discover()` reads `DISPLAY`, parses its display and screen
+numbers, resolves a TCP hostname when needed, and reads the selected
+Xauthority file. `XAUTHORITY` selects the file when set; otherwise discovery
+uses `$HOME/.Xauthority`. The default authorization protocol is
+`MIT-MAGIC-COOKIE-1`; `discoverWithOptions()` can select another protocol and
+set the maximum file size.
+
+The Xauthority reader validates the complete file and matches records by
+protocol name, display number, and connection family/address. It supports local,
+IPv4, IPv6, loopback-local, and wildcard-family records. Resolved TCP addresses
+are pinned into the returned endpoint so the subsequent connection uses the
+same address that matched the authorization record. Missing credentials,
+malformed files, and unreadable paths are errors; discovery never silently
+retries without credentials.
+
+The returned `DisplayDiscovery.Result` owns its endpoint and authorization
+slices and must be deinitialized once. Its values can be passed directly to
+`Client.openWithOptions()`; after that call returns, the result can be released
+because the handshake has already consumed the authorization data. The parsed
+screen number is retained for callers, but the current Client API does not yet
+select a screen.
 
 `Handshake.Response` intentionally remains a status-plus-optional-fields
 structure and is reused directly by `OpenResult`; no parallel diagnostic
@@ -397,14 +420,13 @@ extension per Client and submit typed extension-owned packets through
 `Client.sendExtension()`. Concrete extension-specific request and event
 modules are not yet included and can be added incrementally.
 
-The library does not yet provide display-string parsing, automatic Xauthority
-discovery, non-blocking event polling, resource ID allocation, broad core or
-extension protocol coverage, or BIG-REQUESTS framing. These remain separate
-capabilities and do not change the existing module boundaries.
+Display-string and Xauthority discovery, resource-ID allocation, and typed
+core error/modifier representations are implemented. Non-blocking request/event
+polling, broad core or extension protocol coverage, and BIG-REQUESTS framing
+remain separate capabilities that do not change the existing module boundaries.
 
 ## Remaining roadmap
 
-Display discovery and Xauthority, resource-ID allocation, non-blocking
-request/event polling, and typed core error/modifier representations remain
-tracked follow-ups. Protocol coverage should expand incrementally from the
-pinned XML source and handwritten adapters.
+Non-blocking request/event polling, broader protocol coverage, and BIG-REQUESTS
+framing remain tracked follow-ups. Protocol coverage should expand incrementally
+from the pinned XML source and handwritten adapters.

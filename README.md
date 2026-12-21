@@ -56,6 +56,33 @@ authorization protocol name and its data. `Client.waitEvent()` returns owned
 raw event packets; decode them with the corresponding `protocol.xproto` event
 type.
 
+For environment-based setup, `DisplayDiscovery` resolves `DISPLAY` and the
+matching Xauthority record, then supplies the same explicit endpoint and
+handshake options:
+
+```zig
+var discovered = try x11.DisplayDiscovery.discover(
+    init.gpa,
+    init.io,
+    init.environ_map,
+);
+defer discovered.deinit();
+
+var client = try x11.Client.openWithOptions(
+    init.gpa,
+    init.io,
+    discovered.display,
+    .{
+        .authorization_protocol_name = discovered.authorization_protocol_name,
+        .authorization_protocol_data = discovered.authorization_protocol_data,
+    },
+);
+defer client.close();
+```
+
+The discovery result owns its strings and authorization bytes. It may be
+deinitialized after `Client.openWithOptions()` returns.
+
 ## Ownership and threading
 
 An initialized `Client` owns its connection, setup response, and internal
