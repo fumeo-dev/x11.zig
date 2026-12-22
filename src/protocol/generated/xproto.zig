@@ -3,7 +3,7 @@
 //! Standard X11 request/reply/event prefixes are supplied by protocol framing.
 
 const std = @import("std");
-const protocol = @import("../../protocol.zig");
+const request = @import("../request.zig");
 const Endian = std.builtin.Endian;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
@@ -33,7 +33,7 @@ pub const QueryTree = struct {
     window: u32,
 
     pub const opcode: u8 = 15;
-    pub const response_kind: protocol.ResponseKind = .single;
+    pub const response_kind: request.ResponseKind = .single;
     pub const Reply = QueryTreeReply;
 
     pub fn encode(self: @This(), writer: *Writer, byte_order: Endian) !void {
@@ -77,7 +77,7 @@ pub const QueryTree = struct {
     }
 
     comptime {
-        protocol.validateRequest(@This());
+        request.validateRequest(@This());
     }
 };
 
@@ -167,6 +167,64 @@ test "generated QueryTree reply decodes its counted variable list in both byte o
             QueryTree.decode(std.testing.allocator, &bytes, endian),
         );
     }
+}
+
+test "generated QueryTree reply accepts an empty child list in both byte orders" {
+    for ([_]Endian{ .little, .big }) |endian| {
+        var bytes: [32]u8 = @splat(0);
+        bytes[0] = 1;
+        var reply = try QueryTree.decode(std.testing.allocator, &bytes, endian);
+        try std.testing.expectEqual(@as(usize, 0), reply.children.len);
+        reply.deinit(std.testing.allocator);
+    }
+}
+
+test "generated QueryTree reply rejects truncated and inconsistent child lists" {
+    var short_header: [31]u8 = @splat(0);
+    short_header[0] = 1;
+    try std.testing.expectError(
+        error.InvalidPacket,
+        QueryTree.decode(std.testing.allocator, &short_header, .little),
+    );
+
+    var truncated_children: [35]u8 = @splat(0);
+    truncated_children[0] = 1;
+    truncated_children[4] = 1;
+    truncated_children[16] = 1;
+    try std.testing.expectError(
+        error.InvalidPacket,
+        QueryTree.decode(std.testing.allocator, &truncated_children, .little),
+    );
+
+    var inconsistent_length: [36]u8 = @splat(0);
+    inconsistent_length[0] = 1;
+    inconsistent_length[4] = 2;
+    inconsistent_length[16] = 1;
+    try std.testing.expectError(
+        error.InvalidPacket,
+        QueryTree.decode(std.testing.allocator, &inconsistent_length, .little),
+    );
+
+    var trailing_bytes: [37]u8 = @splat(0);
+    trailing_bytes[0] = 1;
+    trailing_bytes[4] = 1;
+    trailing_bytes[16] = 1;
+    try std.testing.expectError(
+        error.InvalidPacket,
+        QueryTree.decode(std.testing.allocator, &trailing_bytes, .little),
+    );
+}
+
+test "generated QueryTree reply reports child allocation failure" {
+    var bytes: [36]u8 = @splat(0);
+    bytes[0] = 1;
+    bytes[4] = 1;
+    bytes[16] = 1;
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        QueryTree.decode(failing_allocator.allocator(), &bytes, .little),
+    );
 }
 
 test "generated Expose decoder reads the fixed event fields in both byte orders" {

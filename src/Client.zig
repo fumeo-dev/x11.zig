@@ -925,16 +925,20 @@ test "typed Client API specializes no-reply, single, and multiple Cookies" {
     const geometry_cookie = makeCookie(xproto.GetGeometry, 1, 1);
     const map_window_cookie = makeCookie(xproto.MapWindow, 1, 2);
     const multiple_cookie = makeCookie(MultipleRequest, 1, 3);
+    const query_tree_cookie = makeCookie(xproto.QueryTree, 1, 4);
 
     try std.testing.expect(@TypeOf(geometry_cookie) == Cookie(xproto.GetGeometry));
     try std.testing.expect(@TypeOf(map_window_cookie) == Cookie(xproto.MapWindow));
     try std.testing.expect(@TypeOf(multiple_cookie) == Cookie(MultipleRequest));
+    try std.testing.expect(@TypeOf(query_tree_cookie) == Cookie(xproto.QueryTree));
 
     _ = @TypeOf(client.send(xproto.GetGeometry{ .drawable = 1 }));
     _ = @TypeOf(client.send(xproto.MapWindow{ .window = 1 }));
+    _ = @TypeOf(client.send(xproto.QueryTree{ .window = 1 }));
     _ = @TypeOf(client.wait(geometry_cookie));
     _ = @TypeOf(client.wait(map_window_cookie));
     _ = @TypeOf(client.wait(multiple_cookie));
+    _ = @TypeOf(client.wait(query_tree_cookie));
     _ = @TypeOf(client.discard(multiple_cookie));
 }
 
@@ -1297,6 +1301,49 @@ test "owned responses survive Client-owned state cleanup" {
 
     defer response.deinit();
     try std.testing.expectEqual(@as(u8, 0x7a), response.result.reply.bytes[0]);
+}
+
+test "QueryTree Client response retries allocation and owns its child list" {
+    var client = initTestClient(std.testing.allocator);
+    defer deinitTestClient(&client);
+
+    const registration = try registerClientTestRequest(&client, xproto.QueryTree, .single);
+    var bytes: [36]u8 = @splat(0);
+    bytes[0] = 1;
+    bytes[2] = @truncate(registration.sequence);
+    bytes[3] = @truncate(registration.sequence >> 8);
+    bytes[4] = 1;
+    bytes[8] = 0x44;
+    bytes[9] = 0x33;
+    bytes[10] = 0x22;
+    bytes[11] = 0x11;
+    bytes[12] = 0xdd;
+    bytes[13] = 0xcc;
+    bytes[14] = 0xbb;
+    bytes[15] = 0xaa;
+    bytes[16] = 1;
+    bytes[32] = 0x78;
+    bytes[33] = 0x56;
+    bytes[34] = 0x34;
+    bytes[35] = 0x12;
+    var reader = Io.Reader.fixed(&bytes);
+    try client.inbox.receive(&reader);
+
+    var failing_allocator = std.testing.FailingAllocator.init(
+        std.testing.allocator,
+        .{ .fail_index = 0 },
+    );
+    client.allocator = failing_allocator.allocator();
+    try std.testing.expectError(error.OutOfMemory, client.wait(registration.cookie));
+    try client.checkReady();
+
+    client.allocator = std.testing.allocator;
+    var response = try client.wait(registration.cookie);
+    defer response.deinit();
+
+    try std.testing.expectEqual(@as(u32, 0x11223344), response.result.reply.root);
+    try std.testing.expectEqual(@as(u32, 0xaabbccdd), response.result.reply.parent);
+    try std.testing.expectEqualSlices(u32, &[_]u32{0x12345678}, response.result.reply.children);
 }
 
 test "decoder OutOfMemory preserves the packet for retry" {

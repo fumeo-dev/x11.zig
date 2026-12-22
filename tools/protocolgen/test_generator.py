@@ -19,7 +19,8 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn("pub const QueryTreeReply = struct", output)
         self.assertIn("children: []u32", output)
         self.assertIn("pub const Expose = struct", output)
-        self.assertIn("protocol.validateRequest(@This())", output)
+        self.assertIn('const request = @import("../request.zig");', output)
+        self.assertIn("request.validateRequest(@This())", output)
         self.assertIn("bytes.len != 32", output)
 
     def test_rejects_unknown_top_level_construct(self) -> None:
