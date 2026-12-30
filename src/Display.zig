@@ -1,18 +1,25 @@
-const std = @import("std");
+//! Public display targets, parsed display names, and concrete endpoints.
 
-/// Describes how an X server can be reached.
-pub const Display = union(enum) {
-    /// A Unix-domain socket endpoint.
-    unix: []const u8,
+pub const Endpoint = @import("Display/Endpoint.zig").Endpoint;
+/// TCP address metadata used by `Endpoint.tcp`.
+pub const Tcp = Endpoint.Tcp;
+pub const Name = @import("Display/Name.zig").Name;
 
-    /// A TCP endpoint.
-    tcp: Tcp,
+/// Describes what the application asks Client.open() to connect to.
+pub const Target = union(enum) {
+    /// Read DISPLAY from the supplied environment map.
+    environment,
 
-    pub const Tcp = struct {
-        /// The host to connect to.
-        host: []const u8,
+    /// Parse this X11 display name.
+    name: []const u8,
 
-        /// The port to connect to.
-        port: u16,
-    };
+    /// Connect to this explicit endpoint and use its display/screen metadata.
+    endpoint: DirectEndpoint,
+};
+
+/// An explicit endpoint together with Xauthority and default-screen metadata.
+pub const DirectEndpoint = struct {
+    endpoint: Endpoint,
+    display_number: u16 = 0,
+    screen_number: u16 = 0,
 };

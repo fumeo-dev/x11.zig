@@ -74,26 +74,91 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Install Xvfb
+      - name: Install Xvfb and Xauthority tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes xvfb
+          sudo apt-get install --yes xvfb xauth openssl
 
-      - name: Run Client against Xvfb
+      - name: Run Client against unauthenticated and authenticated Xvfb
+        shell: bash
         run: |
+          set -euo pipefail
+          umask 077
+
+          temp_root="$(mktemp -d)"
+          server_pid=""
+          cleanup() {
+            if [[ -n "$server_pid" ]]; then
+              kill "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+            rm -rf "$temp_root"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$temp_root/home"
+          export HOME="$temp_root/home"
+          unset XAUTHORITY
+
+          wait_for_socket() {
+            local socket="$1"
+            for attempt in $(seq 1 100); do
+              if [[ -S "$socket" ]]; then
+                return 0
+              fi
+              if ! kill -0 "$server_pid" 2>/dev/null; then
+                wait "$server_pid"
+                return 1
+              fi
+              sleep 0.1
+            done
+            return 1
+          }
+
           Xvfb :99 -screen 0 1024x768x24 -nolisten tcp -ac &
           server_pid=$!
-          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          wait_for_socket /tmp/.X11-unix/X99
+          DISPLAY=:99 X11_ZIG_INTEGRATION_AUTHORIZATION=automatic zig build integration
+          DISPLAY=:99 X11_ZIG_INTEGRATION_AUTHORIZATION=none zig build integration
+          DISPLAY=:99 X11_ZIG_INTEGRATION_AUTHORIZATION=cleanup-invalid-screen zig build integration
 
-          for attempt in $(seq 1 50); do
-            if [ -S /tmp/.X11-unix/X99 ]; then
-              break
-            fi
-            sleep 0.1
-          done
+          kill "$server_pid" 2>/dev/null || true
+          wait "$server_pid" 2>/dev/null || true
+          server_pid=""
 
-          test -S /tmp/.X11-unix/X99
-          zig build integration
+          cookie="$(openssl rand -hex 16)"
+          authority_file="$temp_root/Xauthority"
+          : > "$authority_file"
+          xauth -f "$authority_file" add :100 MIT-MAGIC-COOKIE-1 "$cookie"
+
+          Xvfb :100 -screen 0 1024x768x24 -nolisten tcp -auth "$authority_file" &
+          server_pid=$!
+          wait_for_socket /tmp/.X11-unix/X100
+          DISPLAY=:100 XAUTHORITY="$authority_file" X11_ZIG_INTEGRATION_AUTHORIZATION=automatic zig build integration
+          DISPLAY=:100 XAUTHORITY="$authority_file" X11_ZIG_INTEGRATION_AUTHORIZATION=required zig build integration
+
+          # Explicit credentials bypass XAUTHORITY and are passed through
+          # unchanged to the setup handshake.
+          DISPLAY=:100 XAUTHORITY="$temp_root/missing-explicit-authority" \
+            X11_ZIG_INTEGRATION_AUTHORIZATION=explicit \
+            X11_ZIG_INTEGRATION_COOKIE_HEX="$cookie" \
+            zig build integration
+
+          # A matching but incorrect automatic cookie must fail at handshake;
+          # Client.open() must not retry another endpoint without credentials.
+          wrong_cookie="$(openssl rand -hex 16)"
+          wrong_authority_file="$temp_root/WrongXauthority"
+          : > "$wrong_authority_file"
+          xauth -f "$wrong_authority_file" add :100 MIT-MAGIC-COOKIE-1 "$wrong_cookie"
+          DISPLAY=:100 XAUTHORITY="$wrong_authority_file" \
+            X11_ZIG_INTEGRATION_AUTHORIZATION=reject-automatic \
+            zig build integration
+
+          # The explicit policy must likewise never fall back to empty auth.
+          DISPLAY=:100 XAUTHORITY="$temp_root/missing-explicit-authority" \
+            X11_ZIG_INTEGRATION_AUTHORIZATION=reject-explicit \
+            X11_ZIG_INTEGRATION_COOKIE_HEX="$wrong_cookie" \
+            zig build integration
 
   protocol-generator:
     name: Protocol generator

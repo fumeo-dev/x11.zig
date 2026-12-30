@@ -2,7 +2,7 @@ const std = @import("std");
 const x11 = @import("x11");
 
 pub fn main(init: std.process.Init) !void {
-    var connection = try x11.Connection.open(
+    var connection = try x11.Connection.connect(
         init.gpa,
         init.io,
         .{ .unix = "/tmp/.X11-unix/X0" },

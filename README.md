@@ -14,20 +14,19 @@ Early development.
 
 ## Quick Start
 
-The following example opens a connection, sends a typed `GetInputFocus`
-request, and waits for its reply. Replace the socket path with the endpoint
-used by your X server.
+The following example opens the display selected by `DISPLAY`, sends a typed
+`GetInputFocus` request, and waits for its reply. The caller supplies the
+process environment map explicitly; the library does not read global
+process-environment state.
 
 ```zig
 const std = @import("std");
 const x11 = @import("x11");
 
 pub fn main(init: std.process.Init) !void {
-    var client = try x11.Client.open(
-        init.gpa,
-        init.io,
-        .{ .unix = "/tmp/.X11-unix/X0" },
-    );
+    var client = try x11.Client.open(init.gpa, init.io, .{
+        .environ_map = init.environ_map,
+    });
     defer client.close();
 
     const cookie = try client.send(x11.protocol.xproto.GetInputFocus{});
@@ -47,41 +46,21 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`Client.send()` queues a request and returns a request-specific `Cookie`.
-`Client.wait()` uses that Cookie to return the matching typed reply or X11
-error. A response owns any decoded memory and must be deinitialized.
+`Client.Options.display` defaults to `.environment`. Set it to `.name = ":0.1"`
+to select a display name explicitly, or `.endpoint` to supply a concrete
+`Display.DirectEndpoint`. `Client.Options.authorization` defaults to
+`.automatic`: candidates with matching `MIT-MAGIC-COOKIE-1` records are tried
+first; candidates without a match are considered without credentials only if
+the matching candidates cannot establish a transport. A server rejection never
+causes an unauthenticated retry. Use `.required`, `.none`, or `.explicit` to
+select another authorization policy.
+`byte_order` and `max_packet_size` are also configurable.
 
-Use `Client.openWithOptions()` to select the wire byte order or provide an
-authorization protocol name and its data. `Client.waitEvent()` returns owned
-raw event packets; decode them with the corresponding `protocol.xproto` event
-type.
-
-For environment-based setup, `DisplayDiscovery` resolves `DISPLAY` and the
-matching Xauthority record, then supplies the same explicit endpoint and
-handshake options:
-
-```zig
-var discovered = try x11.DisplayDiscovery.discover(
-    init.gpa,
-    init.io,
-    init.environ_map,
-);
-defer discovered.deinit();
-
-var client = try x11.Client.openWithOptions(
-    init.gpa,
-    init.io,
-    discovered.display,
-    .{
-        .authorization_protocol_name = discovered.authorization_protocol_name,
-        .authorization_protocol_data = discovered.authorization_protocol_data,
-    },
-);
-defer client.close();
-```
-
-The discovery result owns its strings and authorization bytes. It may be
-deinitialized after `Client.openWithOptions()` returns.
+`Client.defaultScreen()` returns the screen selected by the display name's
+screen number, and `defaultScreenIndex()` returns its index. The retained
+`Handshake.Response` remains available as `client.setup`; the standalone
+`Handshake.perform()` API remains useful when callers need to inspect a
+non-success setup response directly.
 
 ## Ownership and threading
 
@@ -103,6 +82,7 @@ its recorded byte order, then deinitialize the event when finished.
 
 ## Documentation
 
+- [Unified Client opening and display resolution](docs/decisions/0004-client-opening.md): the accepted design for the single Client constructor, display targets, transport resolution, authorization, and screen selection.
 - [Protocol definition strategy](docs/decisions/0001-protocol-definitions.md):
   the selected source-of-truth and generation model for protocol declarations.
 - [Extension protocol architecture](docs/decisions/0002-extension-protocol.md):

@@ -8,7 +8,9 @@ const Client = @This();
 
 const std = @import("std");
 const Connection = @import("Connection.zig");
-const Display = @import("Display.zig").Display;
+const Display = @import("Display.zig");
+const Resolver = @import("Display/Resolver.zig");
+const Xauthority = @import("Display/Xauthority.zig");
 const Handshake = @import("Handshake.zig");
 const Inbox = @import("Inbox.zig");
 const protocol = @import("protocol.zig");
@@ -181,35 +183,44 @@ pub fn ExtensionInfo(comptime Extension: type) type {
 /// An owned raw event packet transferred from the Client to its caller.
 pub const Event = Inbox.Event;
 
-/// The result of opening a Client while retaining a non-success setup response.
-///
-/// The `.client` variant owns an initialized Client. The `.handshake` variant
-/// owns the server's failed or authentication-required Handshake.Response.
-pub const OpenResult = union(enum) {
-    client: Client,
-    handshake: Handshake.Response,
+/// Authorization credentials used in the X11 setup request.
+pub const Credential = Xauthority.Credential;
 
-    /// Releases the resource owned by the active result variant.
-    pub fn deinit(self: *OpenResult) void {
-        switch (self.*) {
-            .client => |*client| client.close(),
-            .handshake => |*response| response.deinit(),
-        }
-    }
+/// Controls how Client.open() obtains X11 authorization data.
+pub const Authorization = union(enum) {
+    /// Try matching MIT-MAGIC-COOKIE-1 candidates before candidates without a match.
+    automatic,
+    /// Require a matching MIT-MAGIC-COOKIE-1 record before connecting.
+    required,
+    /// Do not read an authority file or send authorization data.
+    none,
+    /// Send exactly the supplied protocol name and data.
+    explicit: Credential,
 };
 
-/// Options used when opening a Client.
-pub const OpenOptions = struct {
-    /// Byte order used by the X11 connection and all subsequent requests.
+/// Options used to resolve, authorize, and initialize an X11 Client.
+pub const Options = struct {
+    /// Display selection. Defaults to DISPLAY from `environ_map`.
+    display: Display.Target = .environment,
+    /// Environment used for DISPLAY, TMPDIR, XAUTHORITY, and HOME.
+    /// This is required; Client.open() never reads the process-global map.
+    environ_map: *const std.process.Environ.Map,
+    /// Byte order used by the X11 connection and subsequent requests.
     byte_order: Endian = .native,
-    /// Optional X11 authorization protocol name.
-    authorization_protocol_name: []const u8 = "",
-    /// Data associated with the selected authorization protocol.
-    authorization_protocol_data: []const u8 = "",
-    /// Maximum complete server packet size in bytes, including its 32-byte header.
-    /// Defaults to 64 MiB, enough for a raw 3840x2160 32-bit pixel payload.
-    /// Raise it when larger legitimate replies are required.
+    /// Authorization policy. Defaults to automatic MIT-MAGIC-COOKIE-1 lookup.
+    authorization: Authorization = .automatic,
+    /// Maximum complete server packet size, including its 32-byte header.
     max_packet_size: usize = Inbox.default_max_packet_size,
+};
+
+const CandidateAuthorization = struct {
+    credential: Credential,
+    has_matching_authority: bool,
+};
+
+const ConnectedCandidate = struct {
+    connection: Connection,
+    credential: Credential,
 };
 
 allocator: Allocator,
@@ -219,96 +230,240 @@ connection: Connection,
 resource_ids: ResourceIdAllocator,
 setup: Handshake.Response,
 inbox: Inbox,
+default_screen_index: usize,
 extension_lookups: std.ArrayList(ExtensionLookupEntry) = .empty,
 lifecycle: Lifecycle = .ready,
 
-/// Opens and initializes an X11 client session using native byte order.
-pub fn open(allocator: Allocator, io: Io, display: Display) !Client {
-    return openWithOptions(allocator, io, display, .{});
-}
+/// Resolves a display target, selects authorization, connects, performs setup,
+/// and returns an initialized Client. All borrowed option data is needed only
+/// until this function returns.
+pub fn open(allocator: Allocator, io: Io, options: Options) !Client {
+    try validateOptions(options);
 
-/// Opens and initializes an X11 client session with explicit options.
-pub fn openWithOptions(
-    allocator: Allocator,
-    io: Io,
-    display: Display,
-    options: OpenOptions,
-) !Client {
-    var result = try openWithDiagnostics(allocator, io, display, options);
+    var resolved = try Resolver.resolve(
+        allocator,
+        io,
+        options.environ_map,
+        options.display,
+    );
+    defer resolved.deinit();
 
-    switch (result) {
-        .client => |*client| return client.*,
-        .handshake => |*response| {
-            const status = response.status;
-            response.deinit();
-            try ensureHandshakeSuccess(status);
-            unreachable;
-        },
+    var authority_database: ?Xauthority.Database = null;
+    if (authorizationUsesAuthority(options.authorization)) {
+        authority_database = try Xauthority.Database.load(
+            allocator,
+            io,
+            options.environ_map,
+        );
     }
-}
+    defer if (authority_database) |*database| database.deinit();
 
-/// Opens a Client and preserves a valid non-success setup response.
-///
-/// On success, `.client` owns the initialized Client. If the server returns
-/// `.failed` or `.authenticate`, `.handshake` owns that response, including
-/// its allocated `reason`; the transport is closed before the result returns.
-/// Transport, I/O, and malformed-response failures remain ordinary errors.
-/// Call `OpenResult.deinit()` exactly once to release the active result.
-pub fn openWithDiagnostics(
-    allocator: Allocator,
-    io: Io,
-    display: Display,
-    options: OpenOptions,
-) !OpenResult {
-    try validateOpenOptions(options);
-    const client_id = try newClientId();
+    const authority: ?*const Xauthority.Database = if (authority_database) |*database|
+        database
+    else
+        null;
 
-    var connection = try Connection.open(allocator, io, display);
-    errdefer connection.close();
+    var selected = try connectCandidates(
+        allocator,
+        io,
+        resolved.candidates,
+        resolved.display_number,
+        options.authorization,
+        authority,
+    );
+    errdefer selected.connection.close();
 
-    const setup = try Handshake.perform(
+    var setup = try Handshake.perform(
         allocator,
         .{
             .byte_order = options.byte_order,
-            .authorization_protocol_name = options.authorization_protocol_name,
-            .authorization_protocol_data = options.authorization_protocol_data,
+            .authorization_protocol_name = selected.credential.protocol_name,
+            .authorization_protocol_data = selected.credential.protocol_data,
         },
-        &connection,
+        &selected.connection,
     );
+    errdefer setup.deinit();
 
-    switch (setup.status) {
-        .success => return .{
-            .client = .{
-                .allocator = allocator,
-                .client_id = client_id,
-                .byte_order = options.byte_order,
-                .connection = connection,
-                .resource_ids = ResourceIdAllocator.init(
-                    setup.resource_id_base orelse unreachable,
-                    setup.resource_id_mask orelse unreachable,
-                ),
-                .setup = setup,
-                .inbox = Inbox.initWithMaxPacketSize(
-                    allocator,
-                    options.byte_order,
-                    options.max_packet_size,
-                ),
-            },
-        },
-        .failed, .authenticate => {
-            connection.close();
-            return handshakeOpenResult(setup);
-        },
+    try ensureHandshakeSuccess(setup.status);
+    const roots = setup.roots orelse return error.NoScreens;
+    const screen_index = try validateDefaultScreen(roots.len, resolved.screen_number);
+
+    return .{
+        .allocator = allocator,
+        .client_id = try newClientId(),
+        .byte_order = options.byte_order,
+        .connection = selected.connection,
+        .resource_ids = ResourceIdAllocator.init(
+            setup.resource_id_base orelse unreachable,
+            setup.resource_id_mask orelse unreachable,
+        ),
+        .setup = setup,
+        .inbox = Inbox.initWithMaxPacketSize(
+            allocator,
+            options.byte_order,
+            options.max_packet_size,
+        ),
+        .default_screen_index = screen_index,
+    };
+}
+
+fn validateOptions(options: Options) error{ InvalidMaxPacketSize, InvalidCredential }!void {
+    if (options.max_packet_size < 32) return error.InvalidMaxPacketSize;
+    switch (options.authorization) {
+        .explicit => |credential| try Xauthority.validateCredential(credential),
+        .automatic, .required, .none => {},
     }
 }
 
-fn validateOpenOptions(options: OpenOptions) error{InvalidMaxPacketSize}!void {
-    if (options.max_packet_size < 32) return error.InvalidMaxPacketSize;
+fn candidateAuthorization(
+    authorization: Authorization,
+    authority: ?*const Xauthority.Database,
+    candidate: Resolver.Candidate,
+    display_number: u16,
+) CandidateAuthorization {
+    const empty: Credential = .{ .protocol_name = "", .protocol_data = "" };
+    return switch (authorization) {
+        .automatic, .required => blk: {
+            const credential = if (authority) |database|
+                database.find(candidate, display_number, Xauthority.default_authorization_protocol)
+            else
+                null;
+            break :blk .{
+                .credential = credential orelse empty,
+                .has_matching_authority = credential != null,
+            };
+        },
+        .none => .{
+            .credential = empty,
+            .has_matching_authority = false,
+        },
+        .explicit => |credential| .{
+            .credential = credential,
+            .has_matching_authority = false,
+        },
+    };
 }
 
-fn handshakeOpenResult(response: Handshake.Response) OpenResult {
-    std.debug.assert(response.status != .success);
-    return .{ .handshake = response };
+fn authorizationUsesAuthority(authorization: Authorization) bool {
+    return switch (authorization) {
+        .automatic, .required => true,
+        .none, .explicit => false,
+    };
+}
+
+fn candidatePhaseCount(authorization: Authorization) usize {
+    return switch (authorization) {
+        .automatic => 2,
+        .required, .none, .explicit => 1,
+    };
+}
+
+fn candidateBelongsToPhase(
+    authorization: Authorization,
+    has_matching_authority: bool,
+    phase: usize,
+) bool {
+    return switch (authorization) {
+        .automatic => switch (phase) {
+            0 => has_matching_authority,
+            1 => !has_matching_authority,
+            else => false,
+        },
+        .required => phase == 0 and has_matching_authority,
+        .none, .explicit => phase == 0,
+    };
+}
+
+/// Returns whether a failed connection attempt justifies trying another
+/// resolved endpoint.
+///
+/// `AddressUnavailable` is deliberately excluded. On Linux, connect(2)
+/// reports `EADDRNOTAVAIL` when automatic local ephemeral-port allocation
+/// fails. That is a local resource/address problem, not evidence that this
+/// remote candidate is unavailable; trying another destination cannot fix it.
+fn shouldRetryConnectionError(err: anyerror) bool {
+    return switch (err) {
+        error.AccessDenied,
+        error.AddressFamilyUnsupported,
+        error.ConnectionPending,
+        error.ConnectionRefused,
+        error.ConnectionResetByPeer,
+        error.FileNotFound,
+        error.HostUnreachable,
+        error.NetworkDown,
+        error.NetworkUnreachable,
+        error.NotDir,
+        error.PermissionDenied,
+        error.ProtocolUnsupportedByAddressFamily,
+        error.ReadOnlyFileSystem,
+        error.SymLinkLoop,
+        error.Timeout,
+        => true,
+        else => false,
+    };
+}
+
+fn connectCandidates(
+    allocator: Allocator,
+    io: Io,
+    candidates: []const Resolver.Candidate,
+    display_number: u16,
+    authorization: Authorization,
+    authority: ?*const Xauthority.Database,
+) !ConnectedCandidate {
+    if (std.meta.activeTag(authorization) == .required) {
+        var found_match = false;
+        for (candidates) |candidate| {
+            if (candidateAuthorization(authorization, authority, candidate, display_number)
+                .has_matching_authority)
+            {
+                found_match = true;
+                break;
+            }
+        }
+        // Fail before opening any socket when the required record is absent.
+        if (!found_match) return error.NoMatchingAuthority;
+    }
+
+    var last_connection_error: ?anyerror = null;
+    for (0..candidatePhaseCount(authorization)) |phase| {
+        for (candidates) |candidate| {
+            const selected_authorization = candidateAuthorization(
+                authorization,
+                authority,
+                candidate,
+                display_number,
+            );
+            if (!candidateBelongsToPhase(
+                authorization,
+                selected_authorization.has_matching_authority,
+                phase,
+            )) continue;
+
+            const connection = Connection.connect(
+                allocator,
+                io,
+                candidate.endpoint,
+            ) catch |err| {
+                if (!shouldRetryConnectionError(err)) return err;
+                last_connection_error = err;
+                continue;
+            };
+
+            return .{
+                .connection = connection,
+                .credential = selected_authorization.credential,
+            };
+        }
+    }
+
+    return last_connection_error orelse error.NoConnectableCandidate;
+}
+
+fn validateDefaultScreen(screen_count: usize, screen_number: u16) error{ NoScreens, InvalidScreenNumber }!usize {
+    if (screen_count == 0) return error.NoScreens;
+    if (@as(usize, screen_number) >= screen_count) return error.InvalidScreenNumber;
+    return @as(usize, screen_number);
 }
 
 fn ensureHandshakeSuccess(status: Handshake.Response.Status) error{ HandshakeFailed, AuthenticationRequired }!void {
@@ -317,6 +472,18 @@ fn ensureHandshakeSuccess(status: Handshake.Response.Status) error{ HandshakeFai
         .failed => return error.HandshakeFailed,
         .authenticate => return error.AuthenticationRequired,
     }
+}
+
+/// Returns the selected default screen's index from the setup response.
+pub fn defaultScreenIndex(self: *const Client) usize {
+    return self.default_screen_index;
+}
+
+/// Returns the selected default screen in the retained setup response.
+/// The pointer remains valid only while this Client remains open.
+pub fn defaultScreen(self: *const Client) *const Handshake.Response.Screen {
+    const roots = self.setup.roots orelse unreachable;
+    return &roots[self.default_screen_index];
 }
 
 /// Closes the client session and releases all resources it owns.
@@ -1062,6 +1229,7 @@ fn initTestClient(allocator: Allocator) Client {
         },
         .inbox = Inbox.init(allocator, .little),
         .resource_ids = ResourceIdAllocator.init(0x1000, 0x0000000c),
+        .default_screen_index = 0,
     };
 }
 
@@ -1108,61 +1276,146 @@ fn registerClientTestRequest(
     return .{ .sequence = sequence, .cookie = cookie };
 }
 
-test "OpenOptions reject packet limits smaller than a fixed header" {
-    const defaults = OpenOptions{};
+test "Client opening and Connection transport have distinct public entry points" {
+    try std.testing.expect(@hasDecl(Client, "open"));
+    try std.testing.expect(@hasDecl(Client, "Options"));
+    try std.testing.expect(!@hasDecl(Client, "openWithOptions"));
+    try std.testing.expect(!@hasDecl(Client, "openWithDiagnostics"));
+    try std.testing.expect(!@hasDecl(Client, "OpenOptions"));
+    try std.testing.expect(!@hasDecl(Client, "OpenResult"));
+    try std.testing.expect(@hasDecl(Connection, "connect"));
+    try std.testing.expect(!@hasDecl(Connection, "open"));
+}
+
+test "Client Options validate packet bounds and explicit credentials" {
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+
+    const defaults: Options = .{ .environ_map = &environ };
+    try validateOptions(defaults);
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), defaults.max_packet_size);
+    try std.testing.expect(std.meta.activeTag(defaults.display) == .environment);
+
     try std.testing.expectError(
         error.InvalidMaxPacketSize,
-        validateOpenOptions(.{ .max_packet_size = 31 }),
+        validateOptions(.{ .environ_map = &environ, .max_packet_size = 31 }),
     );
-    try validateOpenOptions(.{ .max_packet_size = 32 });
-    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), defaults.max_packet_size);
-}
-
-test "diagnostic open result preserves a failed setup response" {
-    var result = handshakeOpenResult(.{
-        .allocator = std.testing.allocator,
-        .status = .failed,
-        .protocol_major = 11,
-        .protocol_minor = 0,
-        .reason = try std.testing.allocator.dupe(u8, "denied"),
-    });
-    defer result.deinit();
-
-    switch (result) {
-        .client => return error.ExpectedHandshakeResponse,
-        .handshake => |*response| {
-            try std.testing.expectEqual(Handshake.Response.Status.failed, response.status);
-            try std.testing.expectEqualSlices(u8, "denied", response.reason.?);
-        },
-    }
-}
-
-test "diagnostic open result preserves an authentication-required response" {
-    var result = handshakeOpenResult(.{
-        .allocator = std.testing.allocator,
-        .status = .authenticate,
-        .reason = try std.testing.allocator.dupe(u8, "need auth!"),
-    });
-    defer result.deinit();
-
-    switch (result) {
-        .client => return error.ExpectedHandshakeResponse,
-        .handshake => |*response| {
-            try std.testing.expectEqual(Handshake.Response.Status.authenticate, response.status);
-            try std.testing.expectEqualSlices(u8, "need auth!", response.reason.?);
-        },
-    }
-}
-
-test "legacy Client open errors remain specific to setup status" {
+    try validateOptions(.{ .environ_map = &environ, .max_packet_size = 32 });
     try std.testing.expectError(
-        error.HandshakeFailed,
-        ensureHandshakeSuccess(.failed),
+        error.InvalidCredential,
+        validateOptions(.{
+            .environ_map = &environ,
+            .authorization = .{ .explicit = .{ .protocol_name = "", .protocol_data = "x" } },
+        }),
     );
+    try validateOptions(.{
+        .environ_map = &environ,
+        .authorization = .{ .explicit = .{ .protocol_name = "CUSTOM", .protocol_data = "x" } },
+    });
+}
+
+test "automatic authorization tries matching candidates before unauthenticated fallbacks" {
+    const automatic: Authorization = .automatic;
+    const explicit: Authorization = .{
+        .explicit = .{
+            .protocol_name = "CUSTOM",
+            .protocol_data = "test",
+        },
+    };
+    try std.testing.expect(authorizationUsesAuthority(automatic));
+    try std.testing.expect(authorizationUsesAuthority(.required));
+    try std.testing.expect(!authorizationUsesAuthority(.none));
+    try std.testing.expect(!authorizationUsesAuthority(explicit));
+    try std.testing.expectEqual(@as(usize, 2), candidatePhaseCount(automatic));
+    try std.testing.expect(candidateBelongsToPhase(automatic, true, 0));
+    try std.testing.expect(!candidateBelongsToPhase(automatic, false, 0));
+    try std.testing.expect(candidateBelongsToPhase(automatic, false, 1));
+    try std.testing.expect(!candidateBelongsToPhase(automatic, true, 1));
+    try std.testing.expect(!candidateBelongsToPhase(automatic, true, 2));
+
+    try std.testing.expectEqual(@as(usize, 1), candidatePhaseCount(.required));
+    try std.testing.expect(candidateBelongsToPhase(.required, true, 0));
+    try std.testing.expect(!candidateBelongsToPhase(.required, false, 0));
+    try std.testing.expect(!candidateBelongsToPhase(.required, true, 1));
+
+    try std.testing.expectEqual(@as(usize, 1), candidatePhaseCount(.none));
+    try std.testing.expect(candidateBelongsToPhase(.none, false, 0));
+    try std.testing.expectEqual(@as(usize, 1), candidatePhaseCount(explicit));
+    try std.testing.expect(candidateBelongsToPhase(explicit, false, 0));
+    try std.testing.expect(!candidateBelongsToPhase(.none, false, 1));
+}
+
+test "required authorization rejects missing credentials before connecting" {
+    const identities = [_]Resolver.AddressIdentity{};
+    const candidates = [_]Resolver.Candidate{.{
+        .endpoint = .{ .unix = "/nonexistent/X0" },
+        .identities = &identities,
+    }};
     try std.testing.expectError(
-        error.AuthenticationRequired,
-        ensureHandshakeSuccess(.authenticate),
+        error.NoMatchingAuthority,
+        connectCandidates(
+            std.testing.allocator,
+            std.testing.io,
+            &candidates,
+            0,
+            .required,
+            null,
+        ),
     );
+}
+
+test "candidate connection retry distinguishes endpoint errors from systemic failures" {
+    try std.testing.expect(shouldRetryConnectionError(error.ConnectionRefused));
+    try std.testing.expect(shouldRetryConnectionError(error.FileNotFound));
+    try std.testing.expect(shouldRetryConnectionError(error.AccessDenied));
+    try std.testing.expect(shouldRetryConnectionError(error.AddressFamilyUnsupported));
+    try std.testing.expect(shouldRetryConnectionError(error.ProtocolUnsupportedByAddressFamily));
+
+    try std.testing.expect(!shouldRetryConnectionError(error.AddressUnavailable));
+    try std.testing.expect(!shouldRetryConnectionError(error.Canceled));
+    try std.testing.expect(!shouldRetryConnectionError(error.OutOfMemory));
+    try std.testing.expect(!shouldRetryConnectionError(error.ProcessFdQuotaExceeded));
+    try std.testing.expect(!shouldRetryConnectionError(error.SystemResources));
+    try std.testing.expect(!shouldRetryConnectionError(error.Unexpected));
+    try std.testing.expect(!shouldRetryConnectionError(error.WouldBlock));
+    try std.testing.expect(!shouldRetryConnectionError(error.OptionUnsupported));
+    try std.testing.expect(!shouldRetryConnectionError(error.ProtocolUnsupportedBySystem));
+    try std.testing.expect(!shouldRetryConnectionError(error.SocketModeUnsupported));
+}
+
+test "selected default screen is validated against server roots" {
+    try std.testing.expectEqual(@as(usize, 0), try validateDefaultScreen(1, 0));
+    try std.testing.expectEqual(@as(usize, 2), try validateDefaultScreen(3, 2));
+    try std.testing.expectError(error.NoScreens, validateDefaultScreen(0, 0));
+    try std.testing.expectError(error.InvalidScreenNumber, validateDefaultScreen(2, 2));
+}
+
+test "default screen accessors use the selected retained setup root" {
+    var client = initTestClient(std.testing.allocator);
+    defer deinitTestClient(&client);
+
+    const roots = try std.testing.allocator.alloc(Handshake.Response.Screen, 2);
+    client.setup.roots = roots;
+    defer {
+        client.setup.roots = null;
+        std.testing.allocator.free(roots);
+    }
+
+    roots[0] = undefined;
+    roots[0].root = 0x100;
+    roots[0].allowed_depths = &.{};
+    roots[1] = undefined;
+    roots[1].root = 0x200;
+    roots[1].allowed_depths = &.{};
+    client.default_screen_index = 1;
+
+    try std.testing.expectEqual(@as(usize, 1), client.defaultScreenIndex());
+    try std.testing.expectEqual(@as(u32, 0x200), client.defaultScreen().root);
+}
+
+test "setup status maps to the established Client opening errors" {
+    try std.testing.expectError(error.HandshakeFailed, ensureHandshakeSuccess(.failed));
+    try std.testing.expectError(error.AuthenticationRequired, ensureHandshakeSuccess(.authenticate));
     try ensureHandshakeSuccess(.success);
 }
 

@@ -3,7 +3,7 @@
 const Connection = @This();
 
 const std = @import("std");
-const Display = @import("Display.zig").Display;
+const Display = @import("Display.zig").Endpoint;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -24,8 +24,8 @@ writer_buffer: []u8,
 stream_reader: Stream.Reader,
 stream_writer: Stream.Writer,
 
-/// Opens a connection to an X server.
-pub fn open(allocator: Allocator, io: Io, display: Display) !Connection {
+/// Establishes a transport connection to an X server endpoint.
+pub fn connect(allocator: Allocator, io: Io, display: Display) !Connection {
     const stream = switch (display) {
         .unix => |path| try openUnix(io, path),
         .tcp => |tcp| try openTcp(io, tcp),

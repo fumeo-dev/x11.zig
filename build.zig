@@ -46,6 +46,12 @@ pub fn build(b: *std.Build) void {
         }),
     });
     integration.root_module.addImport("x11", x11);
+    const integration_build_step = b.step(
+        "integration-build",
+        "Build the X11 server integration executable without running it",
+    );
+    integration_build_step.dependOn(&integration.step);
+
     const run_integration = b.addRunArtifact(integration);
     const integration_step = b.step("integration", "Run X11 server integration checks");
     integration_step.dependOn(&run_integration.step);
