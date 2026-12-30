@@ -92,7 +92,7 @@ fn openClient(init: std.process.Init) !x11.Client {
             init.io,
             .{
                 .display = try explicitUnixDisplayTarget(init, socket_path),
-                .environ_map = &init.environ_map,
+                .environ_map = init.environ_map,
             },
         ) catch |err| {
             std.debug.print(
@@ -218,7 +218,7 @@ fn openAt(init: std.process.Init, socket_path: []const u8) !?x11.Client {
         init.io,
         .{
             .display = try explicitUnixDisplayTarget(init, socket_path),
-            .environ_map = &init.environ_map,
+            .environ_map = init.environ_map,
         },
     ) catch |err| {
         std.debug.print(
