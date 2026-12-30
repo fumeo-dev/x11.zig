@@ -121,7 +121,7 @@ connection-specific metadata. Do not make the core request path dynamic.
    re-parse the request header. The check preserves request-owned complete
    packet encoding and ensures an oversized request cannot leave a registered
    Inbox entry behind. It applies independently of the inbound
-   `OpenOptions.max_packet_size` limit.
+   `Client.Options.max_packet_size` limit.
 
 ### BIG-REQUESTS is deferred until a real need exists
 

@@ -2,11 +2,9 @@ const std = @import("std");
 const x11 = @import("x11");
 
 pub fn main(init: std.process.Init) !void {
-    var client = try x11.Client.open(
-        init.gpa,
-        init.io,
-        .{ .unix = "/tmp/.X11-unix/X0" },
-    );
+    var client = try x11.Client.open(init.gpa, init.io, .{
+        .environ_map = init.environ_map,
+    });
     defer client.close();
 
     const first = try client.send(

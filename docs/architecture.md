@@ -16,31 +16,40 @@ protocol definitions, packet routing, and client orchestration distinct.
 ## Module boundaries
 
 ```text
-Display --describes--> Connection --transports bytes--> Handshake
-                         ^                                  |
-                         |                                  | setup result
-                         |                                  v
-                         +----------- Client <--------------+
-                                        |
-                          +-------------+-------------+
-                          |                           |
-                       protocol                      Inbox
-                    encode/decode              frame and route raw packets
+Display.Target --> Display.Name / Display.Resolver --> candidates
+                                 |                         |
+                                 v                         v
+                           Display/Xauthority          Client.open
+                                 |                         |
+                                 +---- credentials --------+
+                                                           |
+                                                    Connection.connect
+                                                           |
+                                                    Handshake.perform
+                                                           |
+                                                           v
+                                                      initialized Client
+                                                       /           \
+                                                  protocol         Inbox
+                                               encode/decode   frame and route
 ```
 
-The diagram describes responsibility, not an exact call graph. `Client` owns
-the `Connection` and `Inbox`, performs setup through `Handshake`, and delegates
-wire encoding/decoding to request and event declarations in `protocol`.
+The diagram describes responsibility, not an exact call graph. The resolver
+and Xauthority modules prepare candidate and credential data; `Client.open()`
+coordinates them while `Connection` and `Handshake` retain their independent
+transport and setup boundaries. An initialized `Client` owns the connection
+and Inbox, and delegates wire encoding/decoding to protocol declarations.
 
 | Module | Owns / does | Does not do |
 | --- | --- | --- |
-| `Display.zig` | Describes a Unix socket path or TCP host and port. | Parse `DISPLAY`, resolve display numbers, connect, or perform I/O. |
-| `DisplayDiscovery.zig` | Parses `DISPLAY`, reads Xauthority records, and returns an explicit endpoint with matching credentials. | Mutate `Display`, open a socket, or perform the X11 handshake. |
-| `Connection.zig` | Opens the endpoint and owns the stream plus reader/writer buffers. | Interpret X11 packets or perform setup. |
+| `Display.zig` | Exposes `Target`, pure `Name` parsing, and concrete `Endpoint` values. | Read environment variables, access files, resolve DNS, connect, or perform I/O. |
+| `Display/Resolver.zig` | Resolves a target from an injected environment map into ordered concrete endpoints with their Xauthority address identities. | Read Xauthority files, connect, or perform the X11 handshake. |
+| `Display/Xauthority.zig` | Loads and validates an authority database, then matches credentials against one concrete resolver candidate. | Resolve display names, choose transport candidates, connect, or perform the X11 handshake. |
+| `Connection.zig` | Connects to one concrete endpoint and owns the stream plus reader/writer buffers. | Parse display names, read Xauthority, select fallback candidates, interpret X11 packets, or perform setup. |
 | `Handshake.zig` | Encodes the setup request and parses success, failure, and authentication-required responses. | Open or own the transport. |
 | `protocol.zig` | Defines shared response types, request contracts, X11 errors, and the flat `protocol.xproto` namespace. | Own a connection or route packets. |
 | `Inbox.zig` | Frames raw server packets, tracks request sequences, stores replies/errors, and queues events. | Own `Connection`, Cookies, or typed decoders. |
-| `Client.zig` | Owns the initialized session and coordinates request submission, Cookies, replies, errors, and events. | Reimplement transport or handshake behavior. |
+| `Client.zig` | Orchestrates resolution, authorization policy, candidate connection, setup, screen selection, and the initialized session's request lifecycle. | Reimplement transport, display parsing, Xauthority parsing, or handshake wire behavior. |
 
 `Inbox` is an implementation module. Core protocol declarations are exposed
 through the flat `protocol.xproto` namespace, for example
@@ -48,57 +57,82 @@ through the flat `protocol.xproto` namespace, for example
 
 ## Opening a client
 
-`Client.open()` and `Client.openWithOptions()` are convenience APIs that open a
-`Connection`, perform the X11 setup handshake, and return an initialized Client
-only when the server reports success. They preserve the existing generic
-`HandshakeFailed` and `AuthenticationRequired` errors for non-success statuses.
-On success, the setup response is retained by the Client because it contains
-server information such as screens and resource ID allocation fields.
+`Client.open(allocator, io, options)` is the sole public Client constructor.
+Its options type is `Client.Options`; the caller must provide an
+`std.process.Environ.Map` even when selecting a direct endpoint. This keeps
+`DISPLAY`, `TMPDIR`, `XAUTHORITY`, and `HOME` lookups explicit and ensures the
+library never silently reads process-global environment state. The map and
+all caller-supplied slices are borrowed only for the duration of `open()`.
 
-Use `Client.openWithDiagnostics()` when the caller needs the server's setup
-failure reason or authentication data. It returns an owned `OpenResult`:
+`Options.display` defaults to `.environment`, which reads `DISPLAY` from the
+injected map. Callers may instead select a parsed display `.name`, or a direct
+`.endpoint` with explicit display and screen metadata. `Options.byte_order`
+selects the X11 wire byte order, `Options.max_packet_size` limits complete
+inbound packets, and `Options.authorization` selects one of four policies:
 
-- `.client` contains the initialized Client after a successful handshake.
-- `.handshake` contains the non-success `Handshake.Response`, including its
-  allocated `reason`; the transport has already been closed.
+- `automatic` (default): use a matching `MIT-MAGIC-COOKIE-1` record when one
+  exists; try candidates with matching credentials before candidates without
+  a record, preserving resolver order within each group. The empty-credential
+  fallback is considered only when there is no matching record for that
+  concrete candidate. A server rejection is never followed by an unauthenticated
+  retry.
+- `required`: require at least one matching `MIT-MAGIC-COOKIE-1` record before
+  attempting a transport. Only candidates with a matching record are tried.
+- `none`: do not read an authority file and send empty authorization fields.
+- `explicit`: send the caller-supplied protocol name and data without reading
+  an authority file.
 
-`OpenResult.deinit()` releases whichever resource its active variant owns.
-Transport errors, I/O errors, and malformed setup responses remain ordinary
-errors from `openWithDiagnostics()` rather than being represented as handshake
-results. The options parameter retains the same byte-order and authorization
-inputs as `Client.openWithOptions()`.
+For `automatic` and `required`, `XAUTHORITY` selects the authority file when
+present; otherwise `$HOME/.Xauthority` is used when `HOME` is available. A
+missing default file means no matching record is available. A missing or
+unreadable explicitly configured `XAUTHORITY` path, a malformed file, or a
+file exceeding 1 MiB is an error. The database is fully parsed before its
+records are used. Credential slices borrow the database and are consumed by
+the setup handshake before the database is released.
 
-`Display` is an explicit endpoint value. Display-string parsing and Xauthority
-discovery are provided separately by `DisplayDiscovery`; they are not inserted
-into `Display` or `Connection.open()`.
+`Display` separates the requested target, parsed name, and concrete endpoint.
+`Display.Name.parse()` is pure: its host slice borrows the input, and parsing
+performs no environment, filesystem, DNS, or socket operations.
 
-`DisplayDiscovery.discover()` reads `DISPLAY`, parses its display and screen
-numbers, resolves a TCP hostname when needed, and reads the selected
-Xauthority file. `XAUTHORITY` selects the file when set; otherwise discovery
-uses `$HOME/.Xauthority`. The default authorization protocol is
-`MIT-MAGIC-COOKIE-1`; `discoverWithOptions()` can select another protocol and
-set the maximum file size.
+`Display.Resolver.resolve()` reads `DISPLAY` only from the supplied map, or
+parses an explicit name, and returns ordered concrete candidates. For local
+displays it considers an absolute, usable `TMPDIR` socket path before the
+standard `/tmp/.X11-unix/X<N>` path, removes exact duplicate socket paths,
+and adds loopback TCP candidates only for the unqualified/local protocol.
+Explicit Unix displays do not fall back to TCP. TCP hostnames are resolved to
+numeric addresses; each candidate retains the same numeric address for the
+subsequent connection and its Xauthority family/address identities.
+IPv4-mapped IPv6 identities are normalized to IPv4, and loopback TCP
+candidates also carry a local-host identity. The resolver result owns its
+candidate data and is released after opening.
 
-The Xauthority reader validates the complete file and matches records by
-protocol name, display number, and connection family/address. It supports local,
-IPv4, IPv6, loopback-local, and wildcard-family records. Resolved TCP addresses
-are pinned into the returned endpoint so the subsequent connection uses the
-same address that matched the authorization record. Missing credentials,
-malformed files, and unreadable paths are errors; discovery never silently
-retries without credentials.
+`Display/Xauthority.zig` loads and validates a bounded authority database,
+then matches a concrete candidate's identities and canonical numeric display
+number. It recognizes `FamilyLocal`, IPv4, IPv6, IPv4-mapped IPv6 (through the
+resolver's normalized identity), and `FamilyWild`. Within a candidate it
+selects the first matching record in file order. This module does not choose
+candidate order or establish a connection.
 
-The returned `DisplayDiscovery.Result` owns its endpoint and authorization
-slices and must be deinitialized once. Its values can be passed directly to
-`Client.openWithOptions()`; after that call returns, the result can be released
-because the handshake has already consumed the authorization data. The parsed
-screen number is retained for callers, but the current Client API does not yet
-select a screen.
+`Client.open()` owns the orchestration. It selects candidates according to
+the authorization policy and calls `Connection.connect()` for each concrete
+endpoint. It advances to another candidate only when transport establishment
+fails; non-candidate/system failures such as cancellation, allocation failure,
+resource exhaustion, or unsupported socket operations are returned
+immediately. Once a transport connects, the setup handshake is performed
+exactly once. A setup failure or authentication-required status is returned
+as `HandshakeFailed` or `AuthenticationRequired`; neither causes endpoint
+fallback or an authorization downgrade.
 
-`Handshake.Response` intentionally remains a status-plus-optional-fields
-structure and is reused directly by `OpenResult`; no parallel diagnostic
-structure is introduced. The standalone `Handshake.perform()` API remains
-independently usable and continues to represent success, failure, and
-authentication-required outcomes.
+After a successful handshake, `Client.open()` validates the display's screen
+number against the server's setup roots and retains the selected index.
+`Client.defaultScreenIndex()` returns that index and `Client.defaultScreen()`
+returns a pointer into the Client-owned setup response, valid while the Client
+remains open. The setup response is still available as `client.setup`.
+
+`Connection.connect()` remains independently usable for a caller-selected
+concrete endpoint, and `Handshake.perform()` remains independently usable for
+callers who need to inspect the complete setup response, including a
+non-success status and its reason. Neither operation constructs a Client.
 
 ## Resource ID allocation
 
@@ -342,7 +376,7 @@ Replies and events share one ordered byte stream. `GenericEvent` has a
 variable-length payload and is framed using its length field. Before reading a
 variable-length payload or allocating its retained packet, Inbox checks the
 complete packet size (including the fixed 32-byte header) against
-`Client.OpenOptions.max_packet_size`. The 64 MiB default accommodates a raw
+`Client.Options.max_packet_size`. The 64 MiB default accommodates a raw
 3840x2160 32-bit pixel payload (about 31.6 MiB) with headroom. Applications
 that legitimately receive larger replies can raise it when opening the Client.
 Values below 32 bytes are rejected as `InvalidMaxPacketSize`. The same limit
@@ -358,7 +392,7 @@ transferred Events retain it so they can be decoded after Client closes.
 
 | Value / resource | Owner | Lifetime rule |
 | --- | --- | --- |
-| `Display` path and host slices | Caller | Borrowed; must remain valid while opening the connection. |
+| `Display` target/name/endpoint slices | Caller | Borrowed; must remain valid for the duration of the opening operation. |
 | Allocator and `Io` | Caller | Borrowed by the library; must outlive resources created with them. |
 | Stream and connection buffers | `Connection` (then `Client`) | Released by `Connection.close()` or the owning Client. A live Connection is an owning value and must not be copied. |
 | Socket handle | `Connection`; borrowed by `Client.socketHandle()` | Valid only while the Client is open. External code may register readiness but must not perform I/O, close it, duplicate it, or change its flags. |
@@ -402,7 +436,7 @@ The lifecycle state determines whether an error is sticky:
 
 | Operation | Request-local errors / results | Errors that fail the Client |
 | --- | --- | --- |
-| `open` / `openWithOptions` | Setup status is mapped to `HandshakeFailed` or `AuthenticationRequired`; `openWithDiagnostics` instead returns the owned `Handshake.Response`. `InvalidMaxPacketSize` and connection/setup errors are returned before a Client exists. | Not applicable; no Client has been returned. |
+| `open` | Invalid options, display resolution, authority loading/matching, candidate connection, setup status, and default-screen validation are returned before a Client exists. Setup `.failed` and `.authenticate` map to `HandshakeFailed` and `AuthenticationRequired`; transport or setup failure never triggers a credential downgrade. | Not applicable; no Client has been returned. |
 | `send` | Request encoding, sequence validation, and allocation/registration failures before the application request is written. | A connection-writer error, including failure while writing an automatic synchronization barrier. |
 | `flush` | None after the Client has entered the method in the ready state. | Any writer flush error. |
 | `wait` / `poll` | `InvalidCookie`, `MissingReply`, and request decoder errors. Decoder `OutOfMemory` leaves the raw reply queued for retry; other typed decode failures discard only that Cookie. X11 errors are returned in the response's `x11_error` variant, not as Client failures. `poll` additionally returns `null` while pending. | Errors from receiving/framing/routing packets, plus the `RepliesAfterFinalReply` protocol violation. |

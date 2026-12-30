@@ -12,18 +12,14 @@ Run from the repository root with the Zig version required by
 zig fmt --check .
 zig build test --summary all
 zig build examples
+zig build integration-build
 ```
 
-The integration target requires an X server on display `:99`, at
-`/tmp/.X11-unix/X99`:
-
-```sh
-zig build integration
-```
-
-CI starts Xvfb on that display before running the integration target. Use
-`zig fmt .` to apply formatting locally; `zig fmt --check .` verifies formatting
-without changing files.
+`zig build integration-build` compiles the live-server executable without
+running it. `zig build integration` executes it and requires an X server on the
+selected display. CI starts Xvfb and runs both unauthenticated and
+Xauthority-enabled scenarios. Use `zig fmt .` to apply formatting locally;
+`zig fmt --check .` verifies formatting without changing files.
 
 ## Test layers
 
@@ -42,11 +38,12 @@ revision; do not treat a historical count as a guarantee for later changes.
 
 The core unit suite exercises:
 
-- `Client`: typed Cookies, request submission, blocking waits and non-blocking
-  polling, pending and queued results, multiple-response completion through
-  `poll()`, event FIFO transfer, borrowed socket-handle access, errors,
-  ownership, lifecycle transitions, first-failure retention, request-local
-  decode recovery, and diagnostic setup results.
+- `Client`: opening-option validation, required-authorization preflight,
+  automatic authorization candidate ordering, transport retry classification,
+  default-screen selection, typed
+  Cookies, request submission, blocking waits and non-blocking polling,
+  multiple-response completion, event transfer, borrowed socket handles,
+  errors, ownership, lifecycle transitions, and request-local decode recovery.
 - `Connection`: numeric TCP endpoint parsing, no-data timed reads, consuming
   reader-buffered bytes before socket reads, and immediately available socket
   input using `std.testing.io` loopback streams.
@@ -69,10 +66,9 @@ The core unit suite exercises:
 - Generated `QueryTree`: flat-namespace export, both-byte-order request/reply
   fixtures, empty and non-empty child lists, malformed/truncated lengths,
   allocation failure, and typed Client response retry/deinitialization.
-- `DisplayDiscovery`: local and TCP DISPLAY parsing, display/screen numbers,
-  IPv4/IPv6 endpoint resolution, loopback FamilyLocal matching, Xauthority
-  family/address/number/protocol matching, wildcard records, and malformed
-  or truncated files.
+- `Display.Name`: pure display-name parsing, supported protocol prefixes, local and TCP forms, bracketed and unbracketed IPv6, scope identifiers, numeric bounds, and display/screen canonicalization.
+- `Display.Resolver`: injected `DISPLAY` lookup, local socket path construction, TMPDIR absolute-path handling, Unix path-length validation, local Unix-first and loopback fallback ordering, explicit Unix transport constraints, concrete numeric TCP targets, per-address DNS candidate/identity pairing, requested-family filtering, IPv4-mapped IPv6 identity normalization, and display/screen retention.
+- `Display.Xauthority`: strict record parsing to EOF, FamilyLocal/IPv4/IPv6/FamilyWild matching, file-order selection, canonical display-number matching, configured/default path behavior, missing versus unreadable explicit-file distinctions, exact and excessive file-size boundaries, allocation-failure cleanup, and credential-length validation. Permission-based unreadable-file coverage is skipped when the test process is privileged and the OS therefore permits reading the fixture.
 - The pinned XML protocol generator: deterministic output, checked-in output
   freshness, supported request/reply/list/event constructs, and explicit
   rejection of unsupported declarations.
@@ -80,8 +76,13 @@ The core unit suite exercises:
 `Connection` now has deterministic loopback coverage for the non-blocking
 read path and reader-buffer ordering. Broader connection setup and cleanup
 failure paths still need deterministic fixtures where practical. `Display`
-remains a simple endpoint value; its parsing behavior is tested through
-`DisplayDiscovery`.
+is now a namespace. `Display.Name.parse()` is tested independently, and
+`Display.Resolver` has deterministic unit tests for target resolution and
+candidate construction. The resolver's real DNS ordering, native Termux `TMPDIR` path selection, and
+PRoot-visible socket behavior still require environment-specific validation.
+`Client.open()` now coordinates candidate ordering, Xauthority policy,
+transport retry, setup, and default-screen validation. The ordinary Linux
+Xvfb integration target does not prove native Termux:X11/PRoot compatibility.
 
 ### X11 integration test
 
@@ -96,6 +97,33 @@ connects to Xvfb and exercises:
 - Receipt and decoding of a live `Expose` event.
 - Completion of a no-reply `MapWindow` request using the synchronization
   barrier.
+
+The integration executable accepts the optional
+`X11_ZIG_INTEGRATION_AUTHORIZATION` environment variable. Its values are
+`automatic` (the default), `required`, `none`, `explicit`, `reject-automatic`,
+and `reject-explicit`. Explicit modes also require
+`X11_ZIG_INTEGRATION_COOKIE_HEX`, a 32-character hexadecimal fixture decoded
+to the 16-byte `MIT-MAGIC-COOKIE-1` value. The decoded bytes are owned only
+until `Client.open()` returns.
+
+CI runs the public opening path against an access-control-disabled Xvfb server
+in automatic and none modes, then against an Xauthority-protected Xvfb server
+in automatic, required, and explicit modes. It also supplies an incorrect but
+matching automatic cookie and an incorrect explicit cookie, and requires both
+attempts to fail with `HandshakeFailed`. These negative cases verify that a
+rejected credential is not followed by an unauthenticated endpoint retry.
+The explicit success case points `XAUTHORITY` at a nonexistent path, verifying
+that explicit credentials bypass authority-file loading. All authority files
+and cookies are temporary; credential values are not committed or printed.
+
+The two rejected-credential scenarios run through a cleanup probe that
+checks `std.heap.SafeAllocator` for leaked allocations and compares
+`/proc/self/fd` counts before and after the failed open. A separate
+`cleanup-invalid-screen` run repeats `Client.open()` against `:99.1` when Xvfb
+has only screen 0. That forces a successful transport and handshake followed
+by `InvalidScreenNumber`, then checks that setup allocations and the connected
+socket are released on every attempt. These Linux integration probes exercise
+the post-connect error paths without adding test-only hooks to production code.
 
 It complements unit tests; it does not replace deterministic tests for
 malformed packets, allocation failures, byte-order handling, or all state
@@ -120,10 +148,9 @@ for every declaration:
 
 - `Connection` needs deterministic tests for stream setup, buffer ownership,
   and cleanup failures where the current `std.Io` interfaces permit them.
-- `Display` is a small endpoint value; test it when parsing or validation
-  behavior is added rather than adding tests for trivial field storage.
-- The live integration scenario primarily covers a local Unix socket. It does
-  not cover TCP connections or an authenticated server using Xauthority.
+- The live integration scenario covers local Unix sockets and both
+  unauthenticated and Xauthority-protected Xvfb servers. It does not cover TCP
+  connections or every server-specific authentication behavior.
 - Add big-endian fixtures for every byte-order-sensitive request/reply/event
   encoder or decoder.
 - Add malformed and truncated packet tests, especially for server-controlled
@@ -164,3 +191,26 @@ The generator input is a pinned, checked-in excerpt of upstream xcbproto XML.
 The generated Zig declarations are compiled and their byte-order fixtures run
 as part of `zig build test`. Regeneration is explicit; the build does not
 rewrite generated files.
+
+## Native Termux:X11 and PRoot validation
+
+Linux/Xvfb CI does not prove that the socket path visible to native Termux or a
+PRoot distribution is correct. Validate those environments separately with
+Termux:X11 running and record the Zig version plus the values of `DISPLAY` and
+`TMPDIR` (do not record authorization data).
+
+On native Termux, run from the environment where `zig` and the X11 socket are
+visible:
+
+```sh
+printf 'DISPLAY=%s\nTMPDIR=%s\n' "$DISPLAY" "$TMPDIR"
+zig build integration
+```
+
+For PRoot, make the Termux shared temporary directory visible to the
+container (for example, start the distribution with its shared-tmp option),
+then run the same command inside that distribution. Confirm that the socket
+path selected by `DISPLAY` is visible in that namespace. The resolver checks
+`$TMPDIR/.X11-unix/X<N>` before `/tmp/.X11-unix/X<N>`; it does not create
+socket directories or alter permissions. A successful native Termux run and a
+successful PRoot run should be recorded separately from Linux CI results.
