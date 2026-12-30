@@ -11,9 +11,7 @@ pub fn main(init: std.process.Init) !void {
     var client = try openClient(init);
     defer client.close();
 
-    const roots = client.setup.roots orelse return error.NoScreens;
-    if (roots.len == 0) return error.NoScreens;
-    const root = roots[0].root;
+    const root = client.defaultScreen().root;
 
     std.debug.print(
         \\X11 request-submission benchmark
@@ -92,7 +90,10 @@ fn openClient(init: std.process.Init) !x11.Client {
         const client = x11.Client.open(
             init.gpa,
             init.io,
-            .{ .unix = socket_path },
+            .{
+                .display = try explicitUnixDisplayTarget(init, socket_path),
+                .environ_map = &init.environ_map,
+            },
         ) catch |err| {
             std.debug.print(
                 "Could not connect to X11_SOCKET={s}: {s}\n",
@@ -194,11 +195,31 @@ fn openClient(init: std.process.Init) !x11.Client {
     return error.X11SocketNotFound;
 }
 
+fn explicitUnixDisplayTarget(
+    init: std.process.Init,
+    socket_path: []const u8,
+) !x11.Display.Target {
+    // Retain DISPLAY's display/screen identity for Xauthority lookup and
+    // Client.defaultScreen(), even when the transport path is overridden.
+    const display_text = init.environ_map.get("DISPLAY") orelse ":0";
+    const name = try x11.Display.Name.parse(display_text);
+    return .{
+        .endpoint = .{
+            .endpoint = .{ .unix = socket_path },
+            .display_number = name.display_number,
+            .screen_number = name.screen_number,
+        },
+    };
+}
+
 fn openAt(init: std.process.Init, socket_path: []const u8) !?x11.Client {
     return x11.Client.open(
         init.gpa,
         init.io,
-        .{ .unix = socket_path },
+        .{
+            .display = try explicitUnixDisplayTarget(init, socket_path),
+            .environ_map = &init.environ_map,
+        },
     ) catch |err| {
         std.debug.print(
             "X11 socket unavailable at {s}: {s}\n",
